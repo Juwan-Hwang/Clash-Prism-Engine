@@ -22,6 +22,10 @@ struct TestHost {
     running_config: Mutex<String>,
     /// Prism 工作目录
     workspace: PathBuf,
+    /// 模拟的 WiFi SSID（默认 None）
+    ssid: Option<String>,
+    /// 模拟的核心类型（默认 None，用 trait 默认值）
+    core_type: Option<String>,
 }
 
 impl TestHost {
@@ -35,7 +39,21 @@ impl TestHost {
         Self {
             running_config: Mutex::new(config.to_string()),
             workspace,
+            ssid: None,
+            core_type: None,
         }
+    }
+
+    /// 设置模拟的 WiFi SSID
+    fn with_ssid(mut self, ssid: impl Into<String>) -> Self {
+        self.ssid = Some(ssid.into());
+        self
+    }
+
+    /// 设置模拟的核心类型
+    fn with_core_type(mut self, core_type: impl Into<String>) -> Self {
+        self.core_type = Some(core_type.into());
+        self
     }
 }
 
@@ -65,6 +83,16 @@ impl PrismHost for TestHost {
 
     fn validate_config(&self, _config: &str) -> Result<bool, String> {
         Ok(true)
+    }
+
+    fn get_ssid(&self) -> Option<String> {
+        self.ssid.clone()
+    }
+
+    fn get_core_type(&self) -> Option<String> {
+        self.core_type
+            .clone()
+            .or_else(|| Some("mihomo".to_string()))
     }
 }
 
@@ -744,4 +772,236 @@ rules:
         is_prism.is_prism,
         "对象格式规则应被正确标记为 Prism 管理的规则"
     );
+}
+
+// ══════════════════════════════════════════════════════════
+// ExecutionContext 条件匹配回归测试
+// ══════════════════════════════════════════════════════════
+
+/// test_ssid_condition_match — host 返回匹配的 SSID 时，patch 应被执行
+#[test]
+fn test_ssid_condition_match() {
+    let dir = tempdir().unwrap();
+    let workspace = dir.path().to_path_buf();
+
+    let prism_file = workspace.join("ssid-match.prism.yaml");
+    let prism_content = r#"
+__when__:
+  ssid: "MyWiFi"
+rules:
+  $prepend:
+    - "DOMAIN-SUFFIX,ssid-match.com,PROXY"
+"#;
+    std::fs::write(&prism_file, prism_content).unwrap();
+
+    let host = TestHost::new(&base_config_yaml(), workspace).with_ssid("MyWiFi");
+    let ext = PrismExtension::new(host);
+
+    let result = ext.apply(ApplyOptions::default()).unwrap();
+    assert_eq!(result.stats.total_patches, 1, "SSID 匹配时应执行 patch");
+    assert_eq!(result.stats.succeeded, 1);
+    assert!(
+        result.trace[0].condition_matched,
+        "condition_matched 应为 true"
+    );
+    assert!(
+        result
+            .output_config
+            .contains("DOMAIN-SUFFIX,ssid-match.com,PROXY"),
+        "输出配置应包含 prepend 的规则"
+    );
+}
+
+/// test_ssid_condition_mismatch — host 返回不匹配的 SSID 时，patch 应被跳过
+#[test]
+fn test_ssid_condition_mismatch() {
+    let dir = tempdir().unwrap();
+    let workspace = dir.path().to_path_buf();
+
+    let prism_file = workspace.join("ssid-mismatch.prism.yaml");
+    let prism_content = r#"
+__when__:
+  ssid: "MyWiFi"
+rules:
+  $prepend:
+    - "DOMAIN-SUFFIX,ssid-mismatch.com,PROXY"
+"#;
+    std::fs::write(&prism_file, prism_content).unwrap();
+
+    let host = TestHost::new(&base_config_yaml(), workspace).with_ssid("OtherWiFi");
+    let ext = PrismExtension::new(host);
+
+    let result = ext.apply(ApplyOptions::default()).unwrap();
+    assert_eq!(result.stats.total_patches, 1, "应解析到 1 个 patch");
+    assert_eq!(result.stats.skipped, 1, "SSID 不匹配时应跳过");
+    assert!(
+        !result.trace[0].condition_matched,
+        "condition_matched 应为 false"
+    );
+    assert!(
+        !result
+            .output_config
+            .contains("DOMAIN-SUFFIX,ssid-mismatch.com,PROXY"),
+        "输出配置不应包含被跳过的规则"
+    );
+}
+
+/// test_ssid_condition_none — host 不提供 SSID 时，带 ssid 条件的 patch 应被跳过
+#[test]
+fn test_ssid_condition_none() {
+    let dir = tempdir().unwrap();
+    let workspace = dir.path().to_path_buf();
+
+    let prism_file = workspace.join("ssid-none.prism.yaml");
+    let prism_content = r#"
+__when__:
+  ssid: "MyWiFi"
+rules:
+  $prepend:
+    - "DOMAIN-SUFFIX,ssid-none.com,PROXY"
+"#;
+    std::fs::write(&prism_file, prism_content).unwrap();
+
+    // 不调用 with_ssid，host.get_ssid() 返回 None
+    let host = TestHost::new(&base_config_yaml(), workspace);
+    let ext = PrismExtension::new(host);
+
+    let result = ext.apply(ApplyOptions::default()).unwrap();
+    assert_eq!(
+        result.stats.total_patches, 1,
+        "total_patches 应为 1，表示只评估了一个带 SSID 条件的 patch"
+    );
+    assert_eq!(result.stats.skipped, 1, "ssid=None 时应跳过 patch");
+    assert!(!result.trace[0].condition_matched);
+    assert!(
+        !result
+            .output_config
+            .contains("DOMAIN-SUFFIX,ssid-none.com,PROXY"),
+        "输出配置不应包含被跳过的 ssid-none 规则"
+    );
+}
+
+/// test_core_condition_default — 不覆写 get_core_type 时默认 "mihomo"，core 条件应匹配
+#[test]
+fn test_core_condition_default_mihomo() {
+    let dir = tempdir().unwrap();
+    let workspace = dir.path().to_path_buf();
+
+    let prism_file = workspace.join("core-default.prism.yaml");
+    let prism_content = r#"
+__when__:
+  core: mihomo
+rules:
+  $prepend:
+    - "DOMAIN-SUFFIX,core-default.com,PROXY"
+"#;
+    std::fs::write(&prism_file, prism_content).unwrap();
+
+    // 不覆写 core_type，应使用默认 "mihomo"
+    let host = TestHost::new(&base_config_yaml(), workspace);
+    let ext = PrismExtension::new(host);
+
+    let result = ext.apply(ApplyOptions::default()).unwrap();
+    assert_eq!(
+        result.stats.succeeded, 1,
+        "core=mihomo 且默认 core_type=mihomo 时应匹配"
+    );
+    assert!(result.trace[0].condition_matched);
+}
+
+/// test_core_condition_mismatch — 覆写 core_type 为 clash-rs，DSL 写 mihomo 时不匹配
+#[test]
+fn test_core_condition_mismatch() {
+    let dir = tempdir().unwrap();
+    let workspace = dir.path().to_path_buf();
+
+    let prism_file = workspace.join("core-mismatch.prism.yaml");
+    let prism_content = r#"
+__when__:
+  core: mihomo
+rules:
+  $prepend:
+    - "DOMAIN-SUFFIX,core-mismatch.com,PROXY"
+"#;
+    std::fs::write(&prism_file, prism_content).unwrap();
+
+    let host = TestHost::new(&base_config_yaml(), workspace).with_core_type("clash-rs");
+    let ext = PrismExtension::new(host);
+
+    let result = ext.apply(ApplyOptions::default()).unwrap();
+    assert_eq!(
+        result.stats.skipped, 1,
+        "core=mihomo 但 host=clash-rs 时不匹配"
+    );
+    assert!(!result.trace[0].condition_matched);
+}
+
+/// test_platform_condition_non_match — platform 列表不含当前 OS 时应跳过
+#[test]
+fn test_platform_condition_non_match() {
+    let dir = tempdir().unwrap();
+    let workspace = dir.path().to_path_buf();
+
+    let current_os = std::env::consts::OS;
+    let other_os = match current_os {
+        "linux" => "windows",
+        "windows" => "linux",
+        "macos" => "linux",
+        _ => "linux",
+    };
+    let prism_content = format!(
+        r#"
+__when__:
+  platform: ["{}"]
+rules:
+  $prepend:
+    - "DOMAIN-SUFFIX,platform-non-match.com,PROXY"
+"#,
+        other_os
+    );
+
+    let prism_file = workspace.join("platform-non-match.prism.yaml");
+    std::fs::write(&prism_file, &prism_content).unwrap();
+
+    let host = TestHost::new(&base_config_yaml(), workspace);
+    let ext = PrismExtension::new(host);
+
+    let result = ext.apply(ApplyOptions::default()).unwrap();
+    assert_eq!(result.stats.skipped, 1, "platform 不匹配当前 OS 时应跳过");
+    assert!(!result.trace[0].condition_matched);
+    assert!(
+        !result
+            .output_config
+            .contains("DOMAIN-SUFFIX,platform-non-match.com,PROXY"),
+        "输出配置不应包含被跳过的 platform-non-match 规则"
+    );
+}
+
+/// test_platform_condition_match — platform 条件应匹配当前 OS
+#[test]
+fn test_platform_condition_match() {
+    let dir = tempdir().unwrap();
+    let workspace = dir.path().to_path_buf();
+
+    let current_os = std::env::consts::OS;
+    let prism_content = format!(
+        r#"
+__when__:
+  platform: ["{}", "linux"]
+rules:
+  $prepend:
+    - "DOMAIN-SUFFIX,platform-match.com,PROXY"
+"#,
+        current_os
+    );
+
+    let prism_file = workspace.join("platform-match.prism.yaml");
+    std::fs::write(&prism_file, &prism_content).unwrap();
+
+    let host = TestHost::new(&base_config_yaml(), workspace);
+    let ext = PrismExtension::new(host);
+
+    let result = ext.apply(ApplyOptions::default()).unwrap();
+    assert_eq!(result.stats.succeeded, 1, "platform 包含当前 OS 时应匹配");
+    assert!(result.trace[0].condition_matched);
 }

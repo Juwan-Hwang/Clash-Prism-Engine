@@ -28,6 +28,8 @@
 //! | [`script_count`](PrismHost::script_count) | 返回 `Ok(0)` |
 //! | [`plugin_count`](PrismHost::plugin_count) | 返回 `Ok(0)` |
 //! | [`get_current_profile`](PrismHost::get_current_profile) | 返回 `None`（`__when__.profile` 条件匹配依赖此方法） |
+//! | [`get_ssid`](PrismHost::get_ssid) | 返回 `None`（`__when__.ssid` 条件匹配依赖此方法） |
+//! | [`get_core_type`](PrismHost::get_core_type) | 返回 `Some("mihomo")`（`__when__.core` 条件匹配依赖此方法） |
 //! | [`get_variables`](PrismHost::get_variables) | 返回空映射（`{{var}}` 模板替换依赖此方法） |
 
 use std::path::PathBuf;
@@ -398,6 +400,27 @@ pub trait PrismHost: Send + Sync {
     /// 实现方应在此方法中 strip 后缀（或反过来），确保两端一致。
     fn get_current_profile(&self) -> Option<String> {
         None
+    }
+
+    /// 获取当前 WiFi SSID
+    ///
+    /// 用于 `__when__.ssid` 条件匹配。宿主应用应检测系统 WiFi 连接状态，
+    /// 返回当前连接的 SSID 名称。
+    ///
+    /// 默认返回 `None`，此时所有带 `__when__.ssid` 条件的 Patch 都会被跳过
+    ///（`check_patch_condition` 中 `context.ssid` 为 `None` 时直接返回 `false`）。
+    fn get_ssid(&self) -> Option<String> {
+        None
+    }
+
+    /// 获取当前代理核心类型
+    ///
+    /// 用于 `__when__.core` 条件匹配。返回核心标识符（如 `"mihomo"`、`"clash-rs"`）。
+    ///
+    /// 默认返回 `"mihomo"`，因为 Prism Engine 的主要目标平台是 mihomo。
+    /// 使用其他核心的宿主应覆盖此方法。
+    fn get_core_type(&self) -> Option<String> {
+        Some("mihomo".to_string())
     }
 
     /// 获取变量模板映射

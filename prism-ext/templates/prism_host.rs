@@ -10,7 +10,7 @@ use std::path::PathBuf;
 
 // ═══════════════════════════════════════════════════════════
 // 第一步：实现 PrismHost trait
-// 只需实现 4 个必须方法，其余 8 个可选方法有默认实现
+// 只需实现 4 个必须方法，其余 10 个可选方法有默认实现
 // ═══════════════════════════════════════════════════════════
 
 pub struct MyHost {
@@ -113,6 +113,8 @@ impl PrismHost for MyHost {
     // fn script_count(&self) -> Result<usize, String> { ... }
     // fn plugin_count(&self) -> Result<usize, String> { ... }
     // fn get_current_profile(&self) -> Option<String> { ... }  // __when__.profile 条件匹配
+    // fn get_ssid(&self) -> Option<String> { ... }  // __when__.ssid 条件匹配
+    // fn get_core_type(&self) -> Option<String> { ... }  // __when__.core 条件匹配（默认 "mihomo"）
     // fn get_variables(&self) -> std::collections::HashMap<String, String> { ... }  // {{var}} 模板替换
 }
 
