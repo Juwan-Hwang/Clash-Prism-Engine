@@ -43,7 +43,7 @@ If you're building a mihomo / Clash GUI client (e.g., a Tauri app), embed Prism 
 
 ```toml
 [dependencies]
-clash-prism-extension = "0.1.8"
+clash-prism-extension = "0.1.9"
 ```
 
 Implement the `PrismHost` trait (4 required methods) to get full configuration management:
@@ -57,6 +57,12 @@ pub trait PrismHost: Send + Sync {
 
     // Optional: override to enable __when__.profile condition matching
     fn get_current_profile(&self) -> Option<String> { None }
+
+    // Optional: override to enable __when__.ssid condition matching
+    fn get_ssid(&self) -> Option<String> { None }
+
+    // Optional: override to enable __when__.core condition matching (default "mihomo")
+    fn get_core_type(&self) -> Option<String> { Some("mihomo".to_string()) }
 
     // Optional: override to enable {{var}} variable template substitution
     fn get_variables(&self) -> HashMap<String, String> { HashMap::new() }

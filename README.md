@@ -43,7 +43,7 @@ Prism Engine 有两种使用方式：
 
 ```toml
 [dependencies]
-clash-prism-extension = "0.1.8"
+clash-prism-extension = "0.1.9"
 ```
 
 实现 `PrismHost` trait（4 个必须方法），即可获得完整的配置管理能力：
@@ -57,6 +57,12 @@ pub trait PrismHost: Send + Sync {
 
     // 可选：覆盖以启用 __when__.profile 条件匹配
     fn get_current_profile(&self) -> Option<String> { None }
+
+    // 可选：覆盖以启用 __when__.ssid 条件匹配
+    fn get_ssid(&self) -> Option<String> { None }
+
+    // 可选：覆盖以启用 __when__.core 条件匹配（默认 "mihomo"）
+    fn get_core_type(&self) -> Option<String> { Some("mihomo".to_string()) }
 
     // 可选：覆盖以启用 {{var}} 变量模板替换
     fn get_variables(&self) -> HashMap<String, String> { HashMap::new() }

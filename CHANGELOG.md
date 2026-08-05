@@ -11,21 +11,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **serde_yml → serde_yaml_ng** — 将 YAML 依赖从已停止维护的 `serde_yml 0.0.12` 迁移到 `serde_yaml_ng 0.10`（API 完全兼容，活跃维护分支）。涉及 crate：core、dsl、script、extension
 
-- **ExecutionContext 填充 ssid/platform/core_type** — `PrismHost` trait 新增 `get_ssid()` 和 `get_core_type()` 可选方法，`extension.rs` 创建 `ExecutionContext` 时填充全部字段。`get_core_type()` 默认返回 `Some("mihomo")`，之前 `core_type` 为 `None` 时 `__when__.core` 条件被静默跳过（永远通过），现在不覆写的宿主会报 `"mihomo"`，如果 DSL 写了 `__when__.core: "clash-rs"` 且宿主未覆写 `get_core_type()`，条件将匹配失败。使用非 mihomo 核心的宿主需覆写此方法
-
 ### Fixed
 
 - **沙箱 constructor 锁定策略** — `runtime.rs` 中内置构造器原型链的 `constructor` 属性描述符从抛异常的 getter 改为只读锁定（`value: ctor, writable: false, configurable: false`），修复 `Array.prototype.concat`、`map`、`filter` 等标准方法因 constructor 访问被拒而失败的问题
+
+- **profile_name 未注入 ExecutionContext** — `compile_pipeline` 中创建 `PatchExecutor` 时未设置 `context.profile_name`，导致 `__when__.profile` 条件匹配始终失败（所有带 profile 条件的 Patch 被静默跳过）；改为通过 `PatchExecutor::with_context()` 从 `PrismHost::get_current_profile()` 获取并注入
 
 ### Performance
 
 - **bulk_items 摘要模式** — append/prepend 操作 ≥ 100 条时，`affected_items` 仅保留一条摘要，完整 item 描述存入 `Arc<[String]>` 共享字段，避免 `last_traces` clone 时的深拷贝开销。`extract_rule_annotations()` 自动适配两种模式
 
 - **annotation 索引优化** — `extract_rule_annotations()` 预构建 `HashMap` 索引，将规则查找从 O(n²) 降为 O(n)。64534 条规则场景下从 66 秒降至毫秒级
-
-### Fixed
-
-- **profile_name 未注入 ExecutionContext** — `compile_pipeline` 中创建 `PatchExecutor` 时未设置 `context.profile_name`，导致 `__when__.profile` 条件匹配始终失败（所有带 profile 条件的 Patch 被静默跳过）；改为通过 `PatchExecutor::with_context()` 从 `PrismHost::get_current_profile()` 获取并注入
 
 ### Added
 
@@ -34,6 +30,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **PrismHost::get_current_profile()** — 新增默认方法，返回当前激活的 Profile 名称（默认 `None`），GUI 接入方可覆盖此方法以启用 `__when__.profile` 条件匹配
 
 - **变量模板系统 (`__vars__` + `{{var}}`)** — DSL 文件支持 `__vars__` 声明文件级变量默认值，Patch 中使用 `{{var_name}}` 或 `{{var_name|default}}` 模板占位符，运行时由 `PrismHost::get_variables()` 注入实际值。优先级：Host 变量 > `__vars__` 文件默认值 > 内联默认值。解决了规则文件跨订阅复用时 proxy group 名称硬编码的问题
+
+## [0.1.9] - 2026-08-06
+
+### Changed
+
+- **ExecutionContext 填充 ssid/platform/core_type** — `PrismHost` trait 新增 `get_ssid()` 和 `get_core_type()` 可选方法，`extension.rs` 创建 `ExecutionContext` 时填充全部字段。`get_core_type()` 默认返回 `Some("mihomo")`，之前 `core_type` 为 `None` 时 `__when__.core` 条件被静默跳过（永远通过），现在不覆写的宿主会报 `"mihomo"`，如果 DSL 写了 `__when__.core: "clash-rs"` 且宿主未覆写 `get_core_type()`，条件将匹配失败。使用非 mihomo 核心的宿主需覆写此方法
+
+### Fixed
+
+- **clash-prism-script clippy lint** — `api.rs` 中 `match current.get(part)` 改为 `?` 操作符，消除 `clippy::question_mark` 警告
 
 ## [0.1.2] - 2026-04-21
 
