@@ -2230,10 +2230,7 @@ fn resolve_path_value<'a>(
                 _ => return None,
             }
         } else {
-            match current.get(part) {
-                Some(v) => current = v,
-                None => return None,
-            }
+            current = current.get(part)?;
         }
     }
     Some(current)

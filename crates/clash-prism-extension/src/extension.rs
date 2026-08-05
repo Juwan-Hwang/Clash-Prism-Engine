@@ -949,7 +949,9 @@ impl<H: PrismHost + 'static> PrismExtension<H> {
 
         let mut executor = PatchExecutor::with_context(ExecutionContext {
             profile_name: self.host.get_current_profile(),
-            ..ExecutionContext::default()
+            ssid: self.host.get_ssid(),
+            platform: Some(std::env::consts::OS.to_string()),
+            core_type: self.host.get_core_type(),
         });
         let config = executor
             .execute(base_config, &sorted_refs)
