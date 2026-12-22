@@ -9,7 +9,7 @@ fn main() {
     let config = SmartConfig::from_toml(SmartConfig::example_toml())
         .expect("示例 TOML 应该能正确解析");
 
-    println!("📋 Smart Config:");
+    println!("Smart Config:");
     println!("   评分算法: {}", config.score.r#type);
     println!(
         "   权重: latency_p90={}, success_rate={}, stability={}",
@@ -66,7 +66,7 @@ fn main() {
     ];
 
     // 4. 排名
-    println!("\n🏆 节点排名:");
+    println!("\n节点排名:");
     let ranking = scorer.rank(&nodes);
     for (name, score, rank) in &ranking {
         println!("   #{:2} {} — 评分 {:.1}", rank, name, score);
@@ -74,7 +74,7 @@ fn main() {
 
     // 5. 选择最佳节点
     if let Some(best) = scorer.select_best(&nodes) {
-        println!("\n🥇 最佳节点: 「{}」 (评分 {:.1})", best.name, scorer.score(best));
+        println!("\n最佳节点: 「{}」 (评分 {:.1})", best.name, scorer.score(best));
     }
 
     // 6. 自适应调度演示

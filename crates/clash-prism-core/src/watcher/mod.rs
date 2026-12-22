@@ -409,7 +409,7 @@ impl FileWatcher {
             dir = %self.config.watch_dir.display(),
             output = %self.config.output_path.display(),
             debounce_ms = self.config.debounce_ms,
-            "👀 文件监听已启动（Ctrl+C 退出）"
+            "文件监听已启动（Ctrl+C 退出）"
         );
 
         // 设置 Ctrl+C (SIGINT) 信号处理，实现优雅退出

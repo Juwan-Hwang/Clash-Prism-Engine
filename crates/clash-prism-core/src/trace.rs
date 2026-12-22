@@ -362,11 +362,11 @@ impl TraceManager {
         let stats = self.statistics();
         report.push_str("╔══ Prism Engine 执行追踪报告 ══╗\n\n");
         report.push_str(&format!(
-            "📊 总览: {} 个 Patch | ✅ 成功 {} | ⏭️ 跳过 {}\n",
+            "总览: {} 个 Patch | 成功 {} | 跳过 {}\n",
             stats.total_patches, stats.succeeded, stats.skipped
         ));
         report.push_str(&format!(
-            "📝 变更: +{} -{} ~{} | ⏱️ 总耗时 {}μs (均 {}μs/patch)\n\n",
+            "变更: +{} -{} ~{} | 总耗时 {}μs (均 {}μs/patch)\n\n",
             stats.total_added,
             stats.total_removed,
             stats.total_modified,
@@ -377,7 +377,7 @@ impl TraceManager {
         // 2. 受影响路径
         let paths = self.affected_paths();
         if !paths.is_empty() {
-            report.push_str("📂 影响范围:\n");
+            report.push_str("影响范围:\n");
             for path in &paths {
                 report.push_str(&format!("   • {}\n", path));
             }

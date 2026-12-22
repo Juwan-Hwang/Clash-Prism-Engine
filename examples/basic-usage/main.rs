@@ -35,7 +35,7 @@ rules:
         }
     };
 
-    println!("✅ 成功编译 {} 个 Patch:", patches.len());
+    println!("成功编译 {} 个 Patch:", patches.len());
     for (i, patch) in patches.iter().enumerate() {
         println!(
             "  [{}] path={} op={}",
@@ -62,14 +62,14 @@ rules:
     };
 
     // 4. 输出最终配置
-    println!("\n📄 最终配置:");
+    println!("\n最终配置:");
     println!(
         "{}",
         serde_json::to_string_pretty(&final_config).unwrap_or_default()
     );
 
     // 5. 输出执行追踪
-    println!("\n🔍 执行追踪:");
+    println!("\n执行追踪:");
     for (i, trace) in executor.traces.iter().enumerate() {
         println!(
             "  [{}] {} — {}μs",

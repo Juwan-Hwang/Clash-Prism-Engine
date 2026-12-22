@@ -54,13 +54,13 @@ fn main() {
         Ok(s) => s,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             eprintln!(
-                "❌ prism-schema.json not found at {}",
+                "error: prism-schema.json not found at {}",
                 schema_path.display()
             );
             std::process::exit(1);
         }
         Err(e) => {
-            eprintln!("❌ Failed to read {}: {}", schema_path.display(), e);
+            eprintln!("error: Failed to read {}: {}", schema_path.display(), e);
             std::process::exit(1);
         }
     };
@@ -68,7 +68,7 @@ fn main() {
     let schema: serde_json::Value = match serde_json::from_str(&schema_str) {
         Ok(v) => v,
         Err(e) => {
-            eprintln!("❌ Failed to parse prism-schema.json: {}", e);
+            eprintln!("error: Failed to parse prism-schema.json: {}", e);
             std::process::exit(1);
         }
     };
@@ -114,7 +114,7 @@ fn main() {
     // Check 1: Every code op exists in the static schema
     for op in &code_ops {
         if !schema_ops.contains(op) {
-            eprintln!("❌ MISSING in prism-schema.json: {}", op);
+            eprintln!("error: MISSING in prism-schema.json: {}", op);
             eprintln!("   Add it to the array_field or config_field definitions.");
             errors += 1;
         }
@@ -123,7 +123,7 @@ fn main() {
     // Check 2: No stale ops in the static schema
     for op in &schema_ops {
         if !code_ops.contains(op) {
-            eprintln!("⚠️  STALE in prism-schema.json: {}", op);
+            eprintln!("warning: STALE in prism-schema.json: {}", op);
             eprintln!("   This op no longer exists in VALID_OPS (parser.rs). Remove it.");
             errors += 1;
         }
@@ -131,7 +131,7 @@ fn main() {
 
     if errors == 0 {
         eprintln!(
-            "✅ prism-schema.json operators are in sync with VALID_OPS ({} ops verified)",
+            "prism-schema.json operators are in sync with VALID_OPS ({} ops verified)",
             code_ops.len()
         );
     } else {

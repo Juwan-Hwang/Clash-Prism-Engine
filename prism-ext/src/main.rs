@@ -117,7 +117,7 @@ fn cmd_init(args: &[String]) -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    println!("✓ 模板已生成:");
+    println!("模板已生成:");
     println!("  {}", host_path.display());
     println!("  {}", readme_path.display());
     println!();

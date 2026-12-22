@@ -4,16 +4,16 @@
 //!
 //! | 权限 | Config Plugin | UI Extension |
 //! |------|:------------:|:------------:|
-//! | `config:read` | ✅ | ✅ (受限) |
-//! | `config:write` | ✅ | ❌ |
-//! | `proxy:test` | ✅ (引擎代为发起) | ❌ |
-//! | `proxy:select` | ✅ | ✅ |
-//! | `store:readwrite` | ✅ | ✅ |
-//! | `network:outbound` | ❌ v1 | ✅ |
-//! | `ui:notify` | ✅ | ✅ |
-//! | `ui:dialog` | ❌ | ✅ |
-//! | `ui:page` | ❌ | ✅ |
-//! | `ui:tray` | ❌ | ✅ |
+//! | `config:read` | 是 | 是（受限） |
+//! | `config:write` | 是 | 否 |
+//! | `proxy:test` | 是（引擎代为发起） | 否 |
+//! | `proxy:select` | 是 | 是 |
+//! | `store:readwrite` | 是 | 是 |
+//! | `network:outbound` | 否（v1） | 是 |
+//! | `ui:notify` | 是 | 是 |
+//! | `ui:dialog` | 否 | 是 |
+//! | `ui:page` | 否 | 是 |
+//! | `ui:tray` | 否 | 是 |
 
 use serde::{Deserialize, Serialize};
 

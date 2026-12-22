@@ -59,7 +59,7 @@ impl PrismHost for MyHost {
 
         // 2. 触发热重载（PATCH /configs?force=true 或你项目的方式）
         //
-        // ⚠️ TODO: 取消下面的注释以启用热重载！
+        // TODO: 取消下面的注释以启用热重载！
         // Prism Engine 已完成配置编译和写入，但需要通知内核重新加载配置。
         // 根据你的 GUI 客户端实现，选择以下方式之一：
         //
