@@ -349,12 +349,11 @@ fn test_script_validate_rejects_function_constructor() {
 }
 
 #[test]
-fn test_script_validate_rejects_process() {
+fn test_script_process_is_unreachable() {
+    // `process` 不存在于 QuickJS；静态检查放行，运行时访问即失败
     let runtime = clash_prism_script::ScriptRuntime::new();
-    assert!(
-        runtime.validate("process.exit(0)").is_err(),
-        "process access should be rejected"
-    );
+    let r = runtime.execute("process.exit(0)", "t", &serde_json::json!({}));
+    assert!(!r.success, "process access should fail at runtime");
 }
 
 #[test]
@@ -1261,8 +1260,12 @@ fn test_e2e_script_sandbox_rejects_dangerous_code() {
     assert!(runtime.validate("require('fs')").is_err());
     // Function constructor — Layer 1 raw check
     assert!(runtime.validate("Function('return 1')()").is_err());
-    // process — Layer 1 raw check
-    assert!(runtime.validate("process.exit(0)").is_err());
+    // process — not a QuickJS global; blocked at runtime
+    assert!(
+        !runtime
+            .execute("process.exit(0)", "t", &serde_json::json!({}))
+            .success
+    );
     // globalThis — Layer 1 raw check
     assert!(runtime.validate("globalThis.eval('code')").is_err());
     // __proto__ — Layer 1 raw check

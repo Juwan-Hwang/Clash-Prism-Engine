@@ -57,8 +57,105 @@ use std::sync::LazyLock;
 //   2. Actual argument extraction uses `find_balanced_parens()` in
 //      `eval_method_call()`, which correctly handles nested parentheses and
 //      string literals. This regex is only used for the initial dispatch.
-static INCLUDES_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"^p\.(\w+(?:\.\w+)*)\.includes\((.+)\)$"#).unwrap());
+static INCLUDES_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"^p\.([\w-]+(?:\.[\w-]+)*)\.(includes|contains|startsWith|endsWith)\((.+)\)$"#)
+        .unwrap()
+});
+
+/// 把常见的 JavaScript 写法改写成求值器支持的等价形式（字符串字面量内不改动）：
+///
+/// - `===` → `==`，`!==` → `!=`
+/// - `p['field']` / `p["field"]` → `p.field`（字段名可含 `-`，如 `skip-cert-verify`）
+///
+/// 这些写法在文档和用户脚本里很常见，以前会被当作不支持的表达式，
+/// 在 `$filter` / `$remove` 中静默失效。
+fn normalize_js_syntax(expr: &str) -> Cow<'_, str> {
+    if !expr.contains("==") && !expr.contains("p[") {
+        return Cow::Borrowed(expr);
+    }
+    let chars: Vec<char> = expr.chars().collect();
+    let mut out = String::with_capacity(expr.len());
+    let mut i = 0;
+    let mut quote: Option<char> = None;
+    while i < chars.len() {
+        let c = chars[i];
+        if let Some(q) = quote {
+            out.push(c);
+            if c == '\\' && i + 1 < chars.len() {
+                out.push(chars[i + 1]);
+                i += 2;
+                continue;
+            }
+            if c == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match c {
+            '"' | '\'' | '`' => {
+                quote = Some(c);
+                out.push(c);
+                i += 1;
+            }
+            '=' | '!' if i + 2 < chars.len() && chars[i + 1] == '=' && chars[i + 2] == '=' => {
+                out.push(c);
+                out.push('=');
+                i += 3;
+            }
+            'p' if i + 2 < chars.len()
+                && chars[i + 1] == '['
+                && (chars[i + 2] == '\'' || chars[i + 2] == '"')
+                && (i == 0
+                    || !(chars[i - 1].is_alphanumeric()
+                        || chars[i - 1] == '_'
+                        || chars[i - 1] == '.')) =>
+            {
+                let q = chars[i + 2];
+                let start = i + 3;
+                let mut j = start;
+                while j < chars.len() && chars[j] != q {
+                    j += 1;
+                }
+                if j + 1 < chars.len() && chars[j + 1] == ']' {
+                    let name: String = chars[start..j].iter().collect();
+                    if !name.is_empty()
+                        && name
+                            .chars()
+                            .all(|ch| ch.is_alphanumeric() || ch == '_' || ch == '-')
+                    {
+                        out.push_str("p.");
+                        out.push_str(&name);
+                        i = j + 2;
+                        continue;
+                    }
+                }
+                out.push(c);
+                i += 1;
+            }
+            _ => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    Cow::Owned(out)
+}
+
+/// JavaScript 真值语义
+fn is_truthy(v: &serde_json::Value) -> bool {
+    match v {
+        serde_json::Value::Null => false,
+        serde_json::Value::Bool(b) => *b,
+        serde_json::Value::Number(n) => n.as_f64().map(|f| f != 0.0 && !f.is_nan()).unwrap_or(true),
+        serde_json::Value::String(s) => !s.is_empty(),
+        serde_json::Value::Array(_) | serde_json::Value::Object(_) => true,
+    }
+}
+
+/// 匹配裸字段引用 `p.a` / `p.a.b`（字段名可含 `-`）
+static FIELD_REF_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"^p\.([\w-]+(?:\.[\w-]+)*)$"#).unwrap());
 
 // Thread-local regex cache (same pattern compiled only once).
 // Uses IndexMap for LRU eviction instead of clearing all on overflow.
@@ -1064,7 +1161,8 @@ const MAX_PRED_DEPTH: u32 = 64;
 /// assert!(!evaluate_predicate("p.port > 9000", &item).unwrap());
 /// ```
 pub fn evaluate_predicate(expr: &str, item: &serde_json::Value) -> Result<bool, ExprError> {
-    evaluate_predicate_inner(expr, item, 0)
+    let expr = normalize_js_syntax(expr);
+    evaluate_predicate_inner(&expr, item, 0)
 }
 
 /// Internal recursive implementation with depth tracking.
@@ -1157,6 +1255,17 @@ fn evaluate_predicate_inner(
                 });
             }
         }
+    }
+
+    // 裸字段引用：按 JavaScript 真值判断（字段不存在视为 undefined → false），
+    // 例如 `p.tls`、`!p.skip-cert-verify`
+    if let Some(caps) = FIELD_REF_RE.captures(expr) {
+        let path = caps.get(1).map(|m| m.as_str()).unwrap_or_default();
+        let mut cur = Some(item);
+        for part in path.split('.') {
+            cur = cur.and_then(|v| v.get(part));
+        }
+        return Ok(cur.map(is_truthy).unwrap_or(false));
     }
 
     Err(ExprError::Unsupported(expr.to_string()))
@@ -1409,19 +1518,31 @@ fn compare_values(left: &ExprValue, right: &ExprValue, op: &str) -> Result<bool,
 /// Returns `Some(bool)` if this is a recognized method call, `None` otherwise.
 fn eval_method_call(expr: &str, item: &serde_json::Value) -> Result<Option<bool>, ExprError> {
     // p.field.includes("text")
+    // 也支持 contains（includes 的别名）、startsWith、endsWith
     if let Some(caps) = INCLUDES_RE.captures(expr) {
         let field_path = caps.get(1).unwrap().as_str();
-        let arg_str = caps.get(2).unwrap().as_str();
+        let method = caps.get(2).unwrap().as_str();
+        let arg_str = caps.get(3).unwrap().as_str();
 
         let field_val = get_nested_field(item, field_path)?;
         let search_str = parse_literal(arg_str)?;
 
         let text = match (&field_val, &search_str) {
-            (serde_json::Value::String(s), ExprValue::String(search)) => s.contains(&**search),
+            (serde_json::Value::String(s), ExprValue::String(search)) => match method {
+                "startsWith" => s.starts_with(&**search),
+                "endsWith" => s.ends_with(&**search),
+                _ => s.contains(&**search),
+            },
+            // 数组的 includes：p.alpn.includes("h2")
+            (serde_json::Value::Array(arr), ExprValue::String(search))
+                if method == "includes" || method == "contains" =>
+            {
+                arr.iter().any(|v| v.as_str() == Some(&**search))
+            }
             _ => {
                 return Err(ExprError::TypeMismatch {
-                    expected: "string.includes(string)".into(),
-                    actual: format!("{:?}.includes({:?})", field_val, search_str),
+                    expected: format!("string.{}(string)", method),
+                    actual: format!("{:?}.{}({:?})", field_val, method, search_str),
                 });
             }
         };
@@ -1503,7 +1624,9 @@ pub fn evaluate_transform_expr(
     expr: &str,
     item: &serde_json::Value,
 ) -> Result<serde_json::Value, ExprError> {
-    let expr = expr.trim();
+    let normalized = normalize_js_syntax(expr.trim());
+    let assignment_form = assignments_to_object(&normalized)?;
+    let expr = assignment_form.as_deref().unwrap_or(&normalized).trim();
 
     // 必须以 { 开头和 } 结尾
     if !(expr.starts_with('{') && expr.ends_with('}')) {
@@ -1552,6 +1675,67 @@ pub fn evaluate_transform_expr(
     }
 
     Ok(result)
+}
+
+/// 把赋值写法 `p.a = <expr>; p.b = <expr>` 改写成 `{...p, "a": <expr>, "b": <expr>}`。
+/// 不是赋值写法时返回 `None`。
+fn assignments_to_object(expr: &str) -> Result<Option<String>, ExprError> {
+    static ASSIGN_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"^p\.([\w-]+)\s*=([^=].*)$"#).unwrap());
+    let expr = expr.trim().trim_end_matches(';').trim();
+    if !expr.starts_with("p.") {
+        return Ok(None);
+    }
+    let mut pairs = Vec::new();
+    for stmt in split_top_level(expr, ';') {
+        let stmt = stmt.trim();
+        if stmt.is_empty() {
+            continue;
+        }
+        let Some(caps) = ASSIGN_RE.captures(stmt) else {
+            return Ok(None);
+        };
+        let key = caps.get(1).map(|m| m.as_str()).unwrap_or_default();
+        let value = caps.get(2).map(|m| m.as_str().trim()).unwrap_or_default();
+        if value.is_empty() {
+            return Err(ExprError::ParseError(format!("missing value in: {}", stmt)));
+        }
+        pairs.push(format!("\"{}\": {}", key, value));
+    }
+    if pairs.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(format!("{{...p, {}}}", pairs.join(", "))))
+}
+
+/// 按顶层分隔符切分（忽略字符串、正则字面量、括号内的分隔符）
+fn split_top_level(s: &str, sep: char) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut depth = 0i32;
+    let mut quote: Option<char> = None;
+    let mut start = 0;
+    let mut prev = '\0';
+    for (i, c) in s.char_indices() {
+        if let Some(q) = quote {
+            if c == q && prev != '\\' {
+                quote = None;
+            }
+        } else {
+            match c {
+                '"' | '\'' | '`' => quote = Some(c),
+                '(' | '[' | '{' => depth += 1,
+                ')' | ']' | '}' => depth -= 1,
+                _ if c == sep && depth == 0 => {
+                    parts.push(&s[start..i]);
+                    start = i + c.len_utf8();
+                }
+                _ => {}
+            }
+        }
+        prev = c;
+    }
+    parts.push(&s[start..]);
+    parts
 }
 
 /// Resolve the value part of a transform expression (handles concat, replace, field access, literals).
