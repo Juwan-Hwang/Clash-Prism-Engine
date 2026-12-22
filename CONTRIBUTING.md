@@ -6,7 +6,7 @@ Thank you for your interest in contributing to Prism Engine! This document provi
 
 ### Prerequisites
 
-- **Rust**: 1.88+ (see `rust-version` in workspace `Cargo.toml`)
+- **Rust**: 1.91+ (see `rust-version` in workspace `Cargo.toml`)
 - **Cargo**: Bundled with Rust toolchain
 - **Git**: Any recent version
 

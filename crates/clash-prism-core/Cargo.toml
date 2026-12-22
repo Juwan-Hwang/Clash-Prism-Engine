@@ -30,7 +30,9 @@ sha2 = { workspace = true }
 # async runtime. ureq is a pure-Rust synchronous HTTP client with no async
 # dependency, making it safe to call from any context without risking
 # tokio thread starvation.
-ureq = { version = "3", optional = true }
+# Plain HTTP only: hot reload talks to the local mihomo external-controller.
+# (ureq default features pull in rustls + aws-lc-sys, a large C build.)
+ureq = { version = "3", optional = true, default-features = false }
 notify = { workspace = true, optional = true }
 ctrlc = { version = "3", optional = true }
 

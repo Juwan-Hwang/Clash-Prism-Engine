@@ -25,6 +25,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `HotReloadStrategy::HttpApi` 新增 `secret: Option<String>` 字段
 - `prism-cli serve` 的认证与 CORS 默认值见上
+- MSRV 提升到 1.91（notify 9 的要求）
+- `http-reload` 只支持 HTTP（ureq 关闭默认的 rustls / aws-lc 依赖），面向本机 mihomo external-controller
 - 脚本静态检查不再拒绝 `process`、`exec`、`spawn`、`globalThis`、`constructor` 等名字（这些在 QuickJS 中不存在或已在运行时禁用）
 
 ### Fixed
