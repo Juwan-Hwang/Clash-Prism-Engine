@@ -309,7 +309,9 @@ impl TargetCompiler {
     ) -> Result<HotReloadResult> {
         match strategy {
             HotReloadStrategy::Signal { pid } => self.reload_by_signal(pid),
-            HotReloadStrategy::HttpApi { url } => self.reload_by_http_api(&url, config_path),
+            HotReloadStrategy::HttpApi { url, secret } => {
+                self.reload_by_http_api(&url, secret.as_deref(), config_path)
+            }
             HotReloadStrategy::None => {
                 tracing::info!(
                     target = "clash_prism_core",
@@ -467,23 +469,31 @@ impl TargetCompiler {
     fn reload_by_http_api(
         &self,
         url: &str,
-        _config_path: &std::path::Path,
+        secret: Option<&str>,
+        config_path: &std::path::Path,
     ) -> Result<HotReloadResult> {
-        // 通过 mihomo/clash-rs 的 RESTful API 触发热重载
-        // PUT /configs?force=true
+        // mihomo / clash-rs RESTful API: PUT /configs?force=true
+        // 请求体必须携带配置路径，否则内核会拒绝（空 body 返回 400）。
         //
-        // Uses ureq (pure-Rust sync HTTP client) instead of
-        // reqwest::blocking. ureq does not depend on tokio's I/O driver,
-        // so it will not block the async runtime even when called from
-        // a tokio context.
+        // ureq 是纯 Rust 的同步 HTTP 客户端，不依赖 tokio I/O 驱动，
+        // 在 tokio 上下文中调用也不会阻塞异步运行时。
         let reload_url = format!("{}/configs?force=true", url.trim_end_matches('/'));
-        match ureq::put(&reload_url).call() {
+        let abs_path =
+            std::fs::canonicalize(config_path).unwrap_or_else(|_| config_path.to_path_buf());
+        let body = serde_json::json!({ "path": abs_path.to_string_lossy() }).to_string();
+
+        let mut req = ureq::put(&reload_url).header("Content-Type", "application/json");
+        if let Some(secret) = secret.filter(|s| !s.is_empty()) {
+            req = req.header("Authorization", format!("Bearer {}", secret));
+        }
+
+        match req.send(body.as_str()) {
             Ok(resp) => Ok(HotReloadResult {
                 strategy: "http-api".to_string(),
                 success: true,
                 detail: format!("HTTP API 热重载成功 (status={})", resp.status()),
             }),
-            Err(ureq::Error::Status(code, _resp)) => Err(crate::error::PrismError::TargetOutput {
+            Err(ureq::Error::StatusCode(code)) => Err(crate::error::PrismError::TargetOutput {
                 message: format!("HTTP API 返回错误: {}", code),
             }),
             Err(e) => Err(crate::error::PrismError::TargetOutput {
@@ -496,6 +506,7 @@ impl TargetCompiler {
     fn reload_by_http_api(
         &self,
         url: &str,
+        _secret: Option<&str>,
         _config_path: &std::path::Path,
     ) -> Result<HotReloadResult> {
         // 无 http-reload feature 时返回提示信息
@@ -870,8 +881,10 @@ pub enum HotReloadStrategy {
     Signal { pid: u32 },
 
     /// 通过 HTTP API 通知（mihomo/clash-rs RESTful API）
-    /// 调用 PUT /configs?force=true
-    HttpApi { url: String },
+    ///
+    /// 调用 `PUT /configs?force=true`，请求体为 `{"path": <配置文件绝对路径>}`。
+    /// 内核设置了 `secret` 时需提供，以 `Authorization: Bearer <secret>` 发送。
+    HttpApi { url: String, secret: Option<String> },
 }
 
 impl std::fmt::Display for HotReloadStrategy {
@@ -879,7 +892,7 @@ impl std::fmt::Display for HotReloadStrategy {
         match self {
             Self::None => write!(f, "none"),
             Self::Signal { pid } => write!(f, "signal(pid={})", pid),
-            Self::HttpApi { url } => write!(f, "http-api({})", url),
+            Self::HttpApi { url, .. } => write!(f, "http-api({})", url),
         }
     }
 }
@@ -898,9 +911,9 @@ pub struct HotReloadResult {
 impl std::fmt::Display for HotReloadResult {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         if self.success {
-            write!(f, "[✅ {}] {}", self.strategy, self.detail)
+            write!(f, "[OK {}] {}", self.strategy, self.detail)
         } else {
-            write!(f, "[❌ {}] {}", self.strategy, self.detail)
+            write!(f, "[FAIL {}] {}", self.strategy, self.detail)
         }
     }
 }

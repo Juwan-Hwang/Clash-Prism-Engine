@@ -26,10 +26,14 @@ const RATE_LIMIT_MAX_IPS: usize = 10000;
 /// 通过 Mutex 保证线程安全，无需外部依赖。
 ///
 /// 内存管理：当 IP 数量超过阈值时，清理所有过期条目；
-/// 否则以概率方式随机清理一个其他 IP 的过期记录（概率性 LRU）。
+/// 否则每 `RATE_LIMIT_SWEEP_EVERY` 次请求做一次全量过期清扫。
 struct RateLimiter {
     buckets: std::sync::Mutex<std::collections::HashMap<String, Vec<Instant>>>,
+    calls: std::sync::atomic::AtomicU64,
 }
+
+/// 每隔多少次请求做一次全量过期清扫
+const RATE_LIMIT_SWEEP_EVERY: u64 = 64;
 
 /// IP 数量超过此阈值时触发全量过期清理
 const RATE_LIMIT_CLEANUP_THRESHOLD: usize = 1024;
@@ -38,6 +42,7 @@ impl RateLimiter {
     fn new() -> Self {
         Self {
             buckets: std::sync::Mutex::new(std::collections::HashMap::new()),
+            calls: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -78,21 +83,18 @@ impl RateLimiter {
                 ts.retain(|&t| t > window_start);
                 !ts.is_empty()
             });
-        } else if buckets.len() > 1 && rand::random::<f32>() < 0.05 {
-            // 概率性 LRU：约 5% 的概率随机选择一个其他 IP 进行清理
-            let idx = rand::random::<usize>() % buckets.len();
-            let key_to_evict = buckets.keys().nth(idx).cloned();
-            if let Some(key) = key_to_evict {
-                // 排除当前请求 IP，避免清理自身记录
-                if key == ip {
-                    // 跳过，不清理当前 IP
-                } else if let Some(ts) = buckets.get_mut(&key) {
-                    ts.retain(|&t| t > window_start);
-                    if ts.is_empty() {
-                        buckets.remove(&key);
-                    }
-                }
-            }
+        } else if self
+            .calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            .is_multiple_of(RATE_LIMIT_SWEEP_EVERY)
+        {
+            // 周期性清扫：每 RATE_LIMIT_SWEEP_EVERY 次请求清理一次所有过期条目。
+            // IP 数量已被 RATE_LIMIT_CLEANUP_THRESHOLD 限制，单次清扫开销可控，
+            // 且行为确定、无需随机数。
+            buckets.retain(|_, ts| {
+                ts.retain(|&t| t > window_start);
+                !ts.is_empty()
+            });
         }
 
         // 清理当前 IP 的过期记录并检查速率
@@ -110,55 +112,21 @@ impl RateLimiter {
 
 /// 速率限制中间件
 ///
-/// 从请求中提取客户端 IP，检查是否超过速率限制。
-/// 优先使用 `ConnectInfo<SocketAddr>`（TCP 层真实 IP），
-/// 仅在不可用时回退到 `x-forwarded-for` 最右侧 IP（最接近的受信代理）。
+/// 以 TCP 层的对端地址（`ConnectInfo<SocketAddr>`）作为客户端标识，
 /// 超限时返回 HTTP 429 Too Many Requests。
-///
-/// 非 localhost 绑定时，禁用 x-forwarded-for 回退（直接拒绝请求），
-/// 因为 x-forwarded-for 可被客户端伪造，非本地绑定场景下安全风险不可接受。
 async fn rate_limit_middleware(
     State(state): State<Arc<AppState>>,
-    connect_info: Option<axum::extract::ConnectInfo<SocketAddr>>,
     req: axum::extract::Request,
     next: axum::middleware::Next,
-) -> impl IntoResponse {
+) -> axum::response::Response {
     let limiter = &state.rate_limiter;
-    let ip = match connect_info {
-        Some(axum::extract::ConnectInfo(addr)) => addr.ip().to_string(),
-        None => {
-            // 非 localhost 绑定时，禁用 x-forwarded-for 回退。
-            // x-forwarded-for 头可被任意客户端伪造，在非本地绑定场景下
-            // 攻击者可通过伪造此头绕过速率限制，直接拒绝请求。
-            if !state.is_localhost {
-                tracing::warn!(
-                    "非 localhost 绑定且 ConnectInfo 不可用，拒绝使用 x-forwarded-for 回退（防止 IP 伪造）"
-                );
-                return (
-                    StatusCode::FORBIDDEN,
-                    Json(serde_json::json!({
-                        "error": "无法确定客户端 IP（非 localhost 绑定需要受信代理传递 ConnectInfo）"
-                    })),
-                )
-                    .into_response();
-            }
-
-            // localhost 场景下允许 x-forwarded-for 回退（安全风险可接受）
-            let forwarded_ip = req
-                .headers()
-                .get("x-forwarded-for")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.split(',').next_back())
-                .map(|s| s.trim())
-                .filter(|s| !s.is_empty());
-
-            if forwarded_ip.is_some() {
-                tracing::warn!("x-forwarded-for 回退被使用（ConnectInfo 不可用），IP 可能被伪造");
-            }
-
-            forwarded_ip.unwrap_or("unknown").to_string()
-        }
-    };
+    // 服务通过 into_make_service_with_connect_info 启动，ConnectInfo 总是存在。
+    // 不信任 x-forwarded-for：它可被任意客户端伪造，用于绕过限流。
+    let ip = req
+        .extensions()
+        .get::<axum::extract::ConnectInfo<SocketAddr>>()
+        .map(|ci| ci.0.ip().to_string())
+        .unwrap_or_else(|| "unknown".to_string());
 
     if !limiter.check(&ip) {
         return (
@@ -176,9 +144,9 @@ async fn rate_limit_middleware(
 /// 共享应用状态
 pub struct AppState {
     pub ext: Arc<clash_prism_extension::PrismExtension<super::CliHost>>,
-    /// API 认证密钥。`None` 表示不启用认证（本地开发模式）
+    /// API 认证密钥。`None` 仅在显式 `--no-auth` 且绑定 loopback 时出现
     pub api_key: Option<String>,
-    /// 是否绑定到 localhost（影响安全策略：x-forwarded-for 回退、CORS 宽松度）
+    /// 是否绑定到 loopback 地址（启用 Host 头校验，防 DNS rebinding）
     pub is_localhost: bool,
     /// 速率限制器
     rate_limiter: Arc<RateLimiter>,
@@ -208,28 +176,20 @@ impl From<String> for ApiError {
 
 /// API Key 认证中间件
 ///
-/// 当 `api_key` 已配置时，验证请求头 `Authorization: Bearer <key>`。
-/// 未配置时跳过认证（向后兼容本地开发场景）。
+/// 校验 `Authorization: Bearer <key>`。服务启动时总会持有一个密钥
+/// （用户指定或随机生成），只有显式 `--no-auth`（仅限 loopback）时跳过。
 async fn auth_middleware(
     State(state): State<Arc<AppState>>,
     req: axum::extract::Request,
     next: axum::middleware::Next,
-) -> impl IntoResponse {
+) -> axum::response::Response {
     if let Some(expected_key) = &state.api_key {
-        let auth_header = req
+        let valid = req
             .headers()
             .get(header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok());
-
-        let valid = auth_header
-            .map(|h| {
-                let prefix = "Bearer ";
-                if !h.starts_with(prefix) {
-                    return false;
-                }
-                let provided = &h[prefix.len()..];
-                super::constant_time_eq(provided, expected_key.as_str())
-            })
+            .and_then(|v| v.to_str().ok())
+            .and_then(|h| h.strip_prefix("Bearer "))
+            .map(|provided| super::constant_time_eq(provided.trim(), expected_key.as_str()))
             .unwrap_or(false);
 
         if !valid {
@@ -246,6 +206,95 @@ async fn auth_middleware(
     next.run(req).await
 }
 
+/// Host 头校验中间件（仅 loopback 绑定时启用）
+///
+/// 浏览器中的恶意网页可以通过 DNS rebinding 把自己的域名解析到 127.0.0.1，
+/// 从而以"同源"身份访问本地服务。校验 Host 头只接受 loopback 名称即可阻断。
+async fn host_check_middleware(
+    State(state): State<Arc<AppState>>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    if state.is_localhost {
+        let host = req
+            .headers()
+            .get(header::HOST)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        if !is_loopback_host(host) {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({
+                    "error": "拒绝访问：Host 头不是本机地址"
+                })),
+            )
+                .into_response();
+        }
+    }
+    next.run(req).await
+}
+
+/// 判断 Host 头（可带端口）是否指向本机
+fn is_loopback_host(host: &str) -> bool {
+    let host = host.trim();
+    // 去掉端口：[::1]:9097 / 127.0.0.1:9097 / localhost:9097
+    let name = if let Some(rest) = host.strip_prefix('[') {
+        match rest.split_once(']') {
+            Some((inner, _)) => inner,
+            None => return false,
+        }
+    } else {
+        host.rsplit_once(':').map(|(h, _)| h).unwrap_or(host)
+    };
+    if name.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    name.parse::<std::net::IpAddr>()
+        .map(|ip| ip.is_loopback())
+        .unwrap_or(false)
+}
+
+/// 判断绑定地址是否为 loopback
+fn is_loopback_bind(bind: &str) -> bool {
+    bind.eq_ignore_ascii_case("localhost")
+        || bind
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .parse::<std::net::IpAddr>()
+            .map(|ip| ip.is_loopback())
+            .unwrap_or(false)
+}
+
+/// 生成 256 位随机 API Key（十六进制）
+fn generate_api_key() -> String {
+    let bytes: [u8; 32] = rand::random();
+    bytes.iter().map(|b| format!("{:02x}", b)).collect()
+}
+
+/// 把自动生成的 API Key 写入 `<prism_dir>/.prism-api-key`，供本机客户端读取。
+/// Unix 上文件权限为 0600。
+fn write_api_key_file(prism_dir: &std::path::Path, key: &str) -> std::io::Result<PathBuf> {
+    std::fs::create_dir_all(prism_dir)?;
+    let path = prism_dir.join(".prism-api-key");
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&path)?;
+        f.write_all(key.as_bytes())?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(&path, key)?;
+    }
+    Ok(path)
+}
+
 /// HTTP Server 启动参数
 pub struct ServeConfig {
     pub bind: String,
@@ -254,7 +303,10 @@ pub struct ServeConfig {
     pub prism_dir: PathBuf,
     pub debounce_ms: u64,
     pub api_key: Option<String>,
+    /// 显式关闭认证（仅 loopback 绑定允许）
+    pub no_auth: bool,
     pub no_watch: bool,
+    /// 允许跨域的来源；`None` 或空表示不允许任何跨域请求
     pub allowed_origins: Option<Vec<String>>,
     /// 强制获取 PID 锁（覆盖已运行的实例）
     pub force: bool,
@@ -266,14 +318,27 @@ pub async fn run(cfg: ServeConfig) -> Result<(), String> {
     // force=true 时强制覆盖已运行的实例锁
     let _pid_lock = super::pid_lock::PidLock::acquire(&cfg.prism_dir, cfg.force)?;
 
-    // 非 localhost 绑定且无 API Key 时输出安全警告
-    let is_localhost = cfg.bind == "127.0.0.1" || cfg.bind == "::1" || cfg.bind == "localhost";
-    if !is_localhost && cfg.api_key.is_none() {
-        eprintln!(
-            "警告：服务绑定到 {}（非 localhost）且未设置 API Key，任何网络用户均可访问 API。",
-            cfg.bind
-        );
-    }
+    let is_localhost = is_loopback_bind(&cfg.bind);
+
+    // 认证策略：默认总是启用。未提供密钥时随机生成并写入工作目录。
+    let mut generated_key_file = None;
+    let api_key = if cfg.no_auth {
+        if !is_localhost {
+            return Err(
+                "--no-auth 只能在 loopback 地址（127.0.0.1 / ::1 / localhost）上使用".into(),
+            );
+        }
+        eprintln!("warning: 已通过 --no-auth 关闭 API 认证，本机任何进程都可以调用此服务");
+        None
+    } else if let Some(key) = cfg.api_key.clone() {
+        Some(key)
+    } else {
+        let key = generate_api_key();
+        let path = write_api_key_file(&cfg.prism_dir, &key)
+            .map_err(|e| format!("写入 API Key 文件失败: {}", e))?;
+        generated_key_file = Some(path);
+        Some(key)
+    };
 
     let host = super::CliHost {
         config_path: cfg.config,
@@ -294,61 +359,26 @@ pub async fn run(cfg: ServeConfig) -> Result<(), String> {
 
     let state = Arc::new(AppState {
         ext: ext.clone(),
-        api_key: cfg.api_key,
+        api_key,
         is_localhost,
         rate_limiter: limiter,
     });
 
-    // CORS 策略：localhost 自动允许所有来源，非 localhost 需要显式配置
-    // 非 localhost 时，即使 allowed_origins 为空数组也不回退到 permissive，
-    // 而是使用最严格的 same-origin 策略（不允许任何跨域请求）。
-    let cors = if is_localhost {
-        tower_http::cors::CorsLayer::permissive()
-    } else if let Some(origins) = cfg.allowed_origins {
-        if origins.is_empty() {
-            // 非 localhost + 空 origins 列表 → 最严格 CORS（不允许任何跨域请求）
-            tracing::warn!(
-                bind = %cfg.bind,
-                "非 localhost 绑定且 allowed_origins 为空，使用最严格 CORS 策略（不允许跨域）"
-            );
-            tower_http::cors::CorsLayer::new()
-                .allow_methods([axum::http::Method::GET, axum::http::Method::POST])
-                .allow_headers([
-                    axum::http::header::CONTENT_TYPE,
-                    axum::http::header::AUTHORIZATION,
-                ])
-        } else {
-            let parsed: Vec<axum::http::HeaderValue> =
-                origins.iter().filter_map(|o| o.parse().ok()).collect();
-            if parsed.is_empty() {
-                tower_http::cors::CorsLayer::new()
-                    .allow_methods([axum::http::Method::GET, axum::http::Method::POST])
-                    .allow_headers([
-                        axum::http::header::CONTENT_TYPE,
-                        axum::http::header::AUTHORIZATION,
-                    ])
-            } else {
-                tower_http::cors::CorsLayer::new()
-                    .allow_origin(parsed)
-                    .allow_methods([axum::http::Method::GET, axum::http::Method::POST])
-                    .allow_headers([
-                        axum::http::header::CONTENT_TYPE,
-                        axum::http::header::AUTHORIZATION,
-                    ])
-            }
-        }
-    } else {
-        tracing::warn!(
-            bind = %cfg.bind,
-            "CORS restricted to same-origin (non-localhost without allowed_origins config)"
-        );
-        tower_http::cors::CorsLayer::new()
-            .allow_methods([axum::http::Method::GET, axum::http::Method::POST])
-            .allow_headers([
-                axum::http::header::CONTENT_TYPE,
-                axum::http::header::AUTHORIZATION,
-            ])
-    };
+    // CORS：只放行显式配置的来源；未配置时不允许任何跨域请求。
+    // （此前 loopback 绑定使用 permissive()，任意网页都能读写本地 API。）
+    let parsed_origins: Vec<axum::http::HeaderValue> = cfg
+        .allowed_origins
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|o| o.parse().ok())
+        .collect();
+    let cors = tower_http::cors::CorsLayer::new()
+        .allow_origin(parsed_origins)
+        .allow_methods([axum::http::Method::GET, axum::http::Method::POST])
+        .allow_headers([
+            axum::http::header::CONTENT_TYPE,
+            axum::http::header::AUTHORIZATION,
+        ]);
 
     // CORS 层必须放在最外层（最后 .layer）。
     // Tower 中间件从底部向上包裹：最内层先执行请求处理，
@@ -367,10 +397,14 @@ pub async fn run(cfg: ServeConfig) -> Result<(), String> {
         .route("/api/watch/start", post(api_watch_start))
         .route("/api/watch/stop", post(api_watch_stop))
         .with_state(state.clone())
-        // 内层 -> 外层：Auth -> RateLimit -> BodyLimit -> CORS
+        // 内层 -> 外层：Auth -> HostCheck -> RateLimit -> BodyLimit -> CORS
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             auth_middleware,
+        ))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            host_check_middleware,
         ))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
@@ -379,18 +413,19 @@ pub async fn run(cfg: ServeConfig) -> Result<(), String> {
         .layer(axum::extract::DefaultBodyLimit::max(10 * 1024 * 1024))
         .layer(cors);
 
-    // 安全提示：默认绑定 127.0.0.1，仅允许本地访问
-    // 如果使用 --bind 0.0.0.0，请确保通过防火墙限制访问，
-    // 并使用 --api-key 启用认证
-
     let addr = format!("{}:{}", cfg.bind, cfg.port);
     println!("Prism Engine HTTP Server");
     println!("   地址: http://{}", addr);
     println!("   API:  http://{}/api/status", addr);
-    if state.api_key.is_some() {
-        println!("   认证: 已启用 (Bearer Token)");
-    } else {
-        println!("   认证: 未启用 (仅适用于本地开发)");
+    match (&state.api_key, &generated_key_file) {
+        (Some(_), Some(path)) => {
+            println!("   认证: 已启用，密钥已随机生成并写入 {}", path.display())
+        }
+        (Some(_), None) => println!("   认证: 已启用 (Bearer Token)"),
+        (None, _) => println!("   认证: 已关闭 (--no-auth)"),
+    }
+    if !is_localhost {
+        println!("   注意: 服务绑定在非本机地址，请确认防火墙策略");
     }
     println!("   按 Ctrl+C 退出\n");
 
@@ -429,7 +464,7 @@ async fn shutdown_signal() {
 }
 
 async fn root() -> &'static str {
-    "Prism Engine HTTP Server — see /api/status"
+    "Prism Engine HTTP Server - see /api/status"
 }
 
 async fn api_status(

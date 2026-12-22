@@ -10,7 +10,7 @@ name = "prism-cli"
 path = "src/main.rs"
 
 [dependencies]
-clash-prism-core = { path = "../crates/clash-prism-core", features = ["watcher"] }
+clash-prism-core = { path = "../crates/clash-prism-core", features = ["watcher", "http-reload"] }
 clash-prism-dsl = { path = "../crates/clash-prism-dsl" }
 clash-prism-script = { path = "../crates/clash-prism-script" }
 clash-prism-plugin = { path = "../crates/clash-prism-plugin" }

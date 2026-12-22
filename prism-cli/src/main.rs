@@ -83,13 +83,18 @@ enum Command {
         /// 文件监听防抖时间（毫秒）
         #[arg(long, default_value_t = 500)]
         debounce_ms: u64,
-        /// API 认证密钥（Bearer Token）。未指定时尝试从 PRISM_API_KEY 环境变量读取；均未指定时不启用认证（适用于本地开发）
-        #[arg(long)]
+        /// API 认证密钥（Bearer Token），也可用环境变量 PRISM_API_KEY。
+        /// 均未指定时启动时随机生成一个，并写入 <prism-dir>/.prism-api-key（权限 0600）
+        #[arg(long, env = "PRISM_API_KEY", hide_env_values = true)]
         api_key: Option<String>,
+        /// 关闭 API 认证。仅允许在 localhost 绑定时使用，且 Host 头校验仍然生效
+        #[arg(long, default_value_t = false, conflicts_with = "api_key")]
+        no_auth: bool,
         /// 禁用文件监听（不自动启动 watcher）
         #[arg(long, default_value_t = false)]
         no_watch: bool,
-        /// 允许的 CORS 来源列表（逗号分隔）。仅非 localhost 绑定时生效。留空表示允许所有来源
+        /// 允许跨域访问的来源列表（逗号分隔，如 tauri://localhost,http://localhost:1420）。
+        /// 未指定时不允许任何跨域请求
         #[arg(long)]
         allowed_origins: Option<String>,
         /// 强制获取 PID 锁（覆盖已运行的实例）
@@ -131,11 +136,20 @@ enum Command {
         /// 输出配置文件路径
         #[arg(default_value = "./config.yaml")]
         output: PathBuf,
-        /// 热重载方式：signal <pid> / http <url>
+        /// 热重载：向指定 PID 发送 SIGHUP（仅 Unix）
         #[arg(long, conflicts_with = "reload_http")]
         reload_signal: Option<u32>,
+        /// 热重载：内核 external-controller 地址，如 http://127.0.0.1:9090
         #[arg(long, conflicts_with = "reload_signal")]
         reload_http: Option<String>,
+        /// 内核 external-controller 的 secret（也可用环境变量 PRISM_CLASH_SECRET）
+        #[arg(
+            long,
+            requires = "reload_http",
+            env = "PRISM_CLASH_SECRET",
+            hide_env_values = true
+        )]
+        reload_secret: Option<String>,
         /// 文件变化防抖时间（毫秒）
         #[arg(long, default_value_t = 300)]
         debounce_ms: u64,
@@ -211,18 +225,18 @@ impl clash_prism_extension::PrismHost for CliHost {
         match &event {
             clash_prism_extension::PrismEvent::PatchApplied { patch_id, stats } => {
                 println!(
-                    "  ✓ Patch [{}] applied: +{} -{} ~{} ({}μs)",
+                    "  [ok] Patch [{}] applied: +{} -{} ~{} ({}μs)",
                     patch_id, stats.added, stats.removed, stats.modified, stats.duration_us
                 );
             }
             clash_prism_extension::PrismEvent::PatchFailed { patch_id, error } => {
-                eprintln!("  ✗ Patch [{}] failed: {}", patch_id, error);
+                eprintln!("  [failed] Patch [{}] failed: {}", patch_id, error);
             }
             clash_prism_extension::PrismEvent::ConfigReloaded { success, message } => {
                 if *success {
-                    println!("  ✓ Config reloaded: {}", message);
+                    println!("  [ok] Config reloaded: {}", message);
                 } else {
-                    eprintln!("  ✗ Config reload failed: {}", message);
+                    eprintln!("  [failed] Config reload failed: {}", message);
                 }
             }
             clash_prism_extension::PrismEvent::RulesChanged {
@@ -328,7 +342,7 @@ fn cmd_apply(
                     .unwrap_or_else(|e| format!("追踪报告生成失败: {}", e));
                 println!("{}", report);
             } else {
-                println!("📊 编译统计:");
+                println!("编译统计:");
                 println!("  总 Patch 数: {}", result.stats.total_patches);
                 println!("  成功: {}", result.stats.succeeded);
                 println!("  跳过: {}", result.stats.skipped);
@@ -342,7 +356,7 @@ fn cmd_apply(
 
                 if !result.rule_annotations.is_empty() {
                     println!(
-                        "\n🏷️  规则注解 ({} 条 Prism 管理的规则):",
+                        "\n规则注解 ({} 条 Prism 管理的规则):",
                         result.rule_annotations.len()
                     );
                 }
@@ -377,7 +391,7 @@ fn cmd_status(prism_dir: PathBuf) -> Result<(), String> {
     let ext = clash_prism_extension::PrismExtension::new(host);
     let status = ext.status();
 
-    println!("📊 Prism Engine Status\n");
+    println!("Prism Engine Status\n");
     println!("  监听中: {}", if status.watching { "是" } else { "否" });
     println!(
         "  上次编译: {}",
@@ -397,14 +411,14 @@ fn cmd_status(prism_dir: PathBuf) -> Result<(), String> {
 }
 
 fn cmd_parse(file: PathBuf) -> Result<(), String> {
-    println!("📂 解析文件: {}\n", file.display());
+    println!("解析文件: {}\n", file.display());
 
     let content = std::fs::read_to_string(&file).map_err(|e| format!("读取文件失败: {}", e))?;
 
     let patches = clash_prism_dsl::DslParser::parse_str(&content, Some(file.clone()))
         .map_err(|e| format!("DSL 解析失败: {}", e))?;
 
-    println!("✅ 成功解析 {} 个 Patch:\n", patches.len());
+    println!("成功解析 {} 个 Patch:\n", patches.len());
     for (i, patch) in patches.iter().enumerate() {
         println!(
             "  {}. {:20} → {:10} [scope: {}]",
@@ -416,16 +430,16 @@ fn cmd_parse(file: PathBuf) -> Result<(), String> {
     }
 
     if !patches.is_empty() {
-        println!("\n🔧 尝试执行（基于空配置）...");
+        println!("\n尝试执行（基于空配置）...");
         let mut executor = clash_prism_core::executor::PatchExecutor::new();
         match executor.execute_owned(serde_json::json!({}), &patches) {
             Ok(cfg) => {
                 println!(
-                    "\n📄 输出:\n{}",
+                    "\n输出:\n{}",
                     serde_json::to_string_pretty(&cfg).unwrap_or_default()
                 );
                 if !executor.traces.is_empty() {
-                    println!("\n🔍 追踪:");
+                    println!("\n追踪:");
                     for (i, t) in executor.traces.iter().enumerate() {
                         println!(
                             "  [{}] {} — {}μs",
@@ -436,7 +450,7 @@ fn cmd_parse(file: PathBuf) -> Result<(), String> {
                     }
                 }
             }
-            Err(e) => println!("\n⚠️  执行失败: {}", e),
+            Err(e) => println!("\n警告: 执行失败: {}", e),
         }
     }
 
@@ -446,19 +460,19 @@ fn cmd_parse(file: PathBuf) -> Result<(), String> {
 }
 
 fn cmd_check(file: PathBuf) -> Result<(), String> {
-    println!("🔍 验证: {}\n", file.display());
+    println!("验证: {}\n", file.display());
 
     let content = std::fs::read_to_string(&file).map_err(|e| format!("读取失败: {}", e))?;
 
     match clash_prism_dsl::DslParser::parse_str(&content, Some(file.clone())) {
         Ok(patches) => {
-            println!("✅ 语法正确，{} 个 Patch", patches.len());
+            println!("语法正确，{} 个 Patch", patches.len());
             for (i, p) in patches.iter().enumerate() {
                 println!("  [{}] {} → {}", i + 1, p.path, p.op.display_name());
             }
             Ok(())
         }
-        Err(e) => Err(format!("❌ 语法错误: {}", e)),
+        Err(e) => Err(format!("error: 语法错误: {}", e)),
     }
 }
 
@@ -484,7 +498,7 @@ fn cmd_run(script: PathBuf, config_file: Option<PathBuf>) -> Result<(), String> 
     rt.validate(&script_content)?;
     let result = rt.execute(&script_content, script.to_string_lossy().as_ref(), &config);
 
-    println!("  状态: {}", if result.success { "✅" } else { "❌" });
+    println!("  状态: {}", if result.success { "成功" } else { "失败" });
     println!("  耗时: {}μs", result.duration_us);
     if let Some(e) = &result.error {
         println!("  错误: {}", e);
@@ -516,7 +530,7 @@ fn cmd_plugin(action: PluginAction) -> Result<(), String> {
                 dir.display().to_string(),
             );
             println!(
-                "✅ 插件: {} v{} ({})",
+                "插件: {} v{} ({})",
                 manifest.name, manifest.version, manifest.id
             );
             Ok(())
@@ -524,9 +538,9 @@ fn cmd_plugin(action: PluginAction) -> Result<(), String> {
         PluginAction::List => {
             let plugins = list_plugins();
             if plugins.is_empty() {
-                println!("📦 已加载插件: (空)");
+                println!("已加载插件: (空)");
             } else {
-                println!("📦 已加载插件 ({} 个):", plugins.len());
+                println!("已加载插件 ({} 个):", plugins.len());
                 for (id, name, version, path) in &plugins {
                     println!("  - {} v{} [{}] ({})", name, version, id, path);
                 }
@@ -541,7 +555,7 @@ fn cmd_plugin(action: PluginAction) -> Result<(), String> {
             let result = loader
                 .execute_plugin(&id, &config)
                 .map_err(|e| e.to_string())?;
-            println!("  状态: {}", if result.success { "✅" } else { "❌" });
+            println!("  状态: {}", if result.success { "成功" } else { "失败" });
             println!("  耗时: {}μs", result.duration_us);
             Ok(())
         }
@@ -553,6 +567,7 @@ fn cmd_watch(
     output: PathBuf,
     reload_signal: Option<u32>,
     reload_http: Option<String>,
+    reload_secret: Option<String>,
     debounce_ms: u64,
 ) -> Result<(), String> {
     use clash_prism_core::target::HotReloadStrategy;
@@ -561,7 +576,7 @@ fn cmd_watch(
     // 防抖时间上限校验（60 秒）
     let debounce_ms = if debounce_ms > 60_000 {
         eprintln!(
-            "⚠️  --debounce-ms {} 超过上限 60000，已自动调整为 60000",
+            "warning: --debounce-ms {} 超过上限 60000，已自动调整为 60000",
             debounce_ms
         );
         60_000
@@ -571,7 +586,10 @@ fn cmd_watch(
 
     let hot_reload = match (reload_signal, reload_http) {
         (Some(pid), _) => HotReloadStrategy::Signal { pid },
-        (_, Some(url)) => HotReloadStrategy::HttpApi { url },
+        (_, Some(url)) => HotReloadStrategy::HttpApi {
+            url,
+            secret: reload_secret,
+        },
         _ => HotReloadStrategy::None,
     };
 
@@ -584,7 +602,7 @@ fn cmd_watch(
         skip_dirs: vec!["node_modules".to_string(), "target".to_string()],
     };
 
-    println!("👀 Watch Mode");
+    println!("Watch Mode");
     println!("   目录: {}", dir.display());
     println!("   输出: {}", output.display());
     println!("   按 Ctrl+C 退出\n");
@@ -668,15 +686,12 @@ async fn main() -> ExitCode {
             config,
             prism_dir,
             debounce_ms,
-            mut api_key,
+            api_key,
+            no_auth,
             no_watch,
             allowed_origins,
             force,
         } => {
-            // 命令行未指定时，尝试从环境变量 PRISM_API_KEY 读取
-            if api_key.is_none() {
-                api_key = std::env::var("PRISM_API_KEY").ok();
-            }
             let origins = allowed_origins.as_ref().map(|s| {
                 s.split(',')
                     .map(|o| o.trim().to_string())
@@ -690,7 +705,8 @@ async fn main() -> ExitCode {
                 config,
                 prism_dir,
                 debounce_ms,
-                api_key,
+                api_key: api_key.filter(|k| !k.is_empty()),
+                no_auth,
                 no_watch,
                 allowed_origins: origins,
                 force,
@@ -706,14 +722,22 @@ async fn main() -> ExitCode {
             output,
             reload_signal,
             reload_http,
+            reload_secret,
             debounce_ms,
-        } => cmd_watch(dir, output, reload_signal, reload_http, debounce_ms),
+        } => cmd_watch(
+            dir,
+            output,
+            reload_signal,
+            reload_http,
+            reload_secret,
+            debounce_ms,
+        ),
     };
 
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("❌ {}", e);
+            eprintln!("error: {}", e);
             ExitCode::FAILURE
         }
     }
