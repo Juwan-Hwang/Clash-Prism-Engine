@@ -7,6 +7,49 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 未发布
+
+所有 crate 从本版本起统一使用工作区版本号，一起发布。
+
+### Security
+
+- **升级 rquickjs 至 0.15（RUSTSEC-2026-0709）** — rquickjs-sys 0.15 以下内置的 quickjs-ng 快照存在可由普通 JavaScript 触发的释放后使用，可导致宿主进程内代码执行
+- **脚本沙箱：封堵 Function 构造器逃逸** — 普通函数 / async / generator / async generator 原型上的 `constructor` 以前未锁定，通过计算属性名（如 `['con','structor'].join('')`）即可拿回 `Function` 并执行任意代码，绕过全部静态检查。现在这些入口全部替换为只会抛错的函数且不可改写；加固脚本执行失败时拒绝运行用户脚本（fail closed）
+- **`prism-cli serve` 默认启用认证并收紧跨域** — 以前绑定 localhost 时默认无认证、CORS 为 permissive 且不校验 Host，任意网页都能读取规则、调用 apply / toggle。现在：
+  - 未提供 `--api-key` / `PRISM_API_KEY` 时随机生成 256 位密钥并写入 `<prism-dir>/.prism-api-key`（Unix 权限 0600）；`--no-auth` 仅允许在 loopback 上使用
+  - 默认不允许任何跨域请求，需用 `--allowed-origins` 显式放行
+  - loopback 绑定时校验 Host 头，阻断 DNS rebinding
+  - 限流只按 TCP 对端地址计数，不再信任 `X-Forwarded-For`
+
+### Breaking
+
+- `HotReloadStrategy::HttpApi` 新增 `secret: Option<String>` 字段
+- `prism-cli serve` 的认证与 CORS 默认值见上
+- 脚本静态检查不再拒绝 `process`、`exec`、`spawn`、`globalThis`、`constructor` 等名字（这些在 QuickJS 中不存在或已在运行时禁用）
+
+### Fixed
+
+- **脚本静态检查大量误拦截** — 注释和字符串里出现 `process`、`import`、`Reflect` 等单词，或使用 `re.exec()`、`class` 构造函数时，脚本会被拒绝。现在只检查去掉注释和字符串后的代码
+- **脚本出错时丢失错误消息** — QuickJS 的 `e.stack` 不含错误消息，结果里只剩调用栈；现在同时包含 `Name: message` 与调用栈
+- **DSL 表达式：常见 JS 写法静默失效** — `===` / `!==`、`p['field']`、`.startsWith()` / `.endsWith()`、单独字段的真值判断、赋值式 `$transform` 以前都报 Unsupported，导致 `$filter` / `$remove` 保留所有元素、`$transform` 不生效。现已支持，另外 `.contains()` 作为 `.includes()` 的别名，数组支持 `.includes()`
+- **`prism-cli watch --reload-http` 从未生效** — CLI 未启用 `http-reload` feature；请求体也缺少 mihomo 要求的 `{"path": ...}`。新增 `--reload-secret` / `PRISM_CLASH_SECRET`
+- **`prism-cli serve` 带路径参数的路由不可用** — axum 0.7 使用 `:param`，代码里的 `{param}` 被当成字面路径；升级 axum 0.8 后生效
+- **release 构建下 panic 隔离失效** — `panic = "abort"` 使 `catch_unwind` 不起作用，改为 `unwind`
+- **`SandboxConfig::is_safe()` 的 debug_assert** — 宿主允许用户切换 `allow_*` 时，debug 构建会直接 panic；已移除，并在文档中说明 `allow_*` 不会给脚本增加任何能力
+- **加固脚本报错信息** — 危险全局名的错误消息因闭包捕获 `var k` 总是显示 `undefined`
+- **Smart 配置** — TOML 中文档写法 `[proxy-groups.<name>]` 以前被静默忽略
+- **插件校验和** — 接受大写十六进制与 `sha256:` 前缀
+- **集成测试从未运行** — 根目录 `tests/integration` 不属于任何 crate，已移入对应 crate 并修复
+
+### Changed
+
+- 程序输出不再包含 emoji
+- `prism-cli apply` 的统计项改称"条目"（统计的是所有路径的增删改，不只是规则）
+- 文档明确 `max_loop_iterations` 计的是中断检查次数（QuickJS 约每 1 万条字节码检查一次），`max_recursion_depth` 限制的是 `call` / `apply` 嵌套深度
+- 依赖升级：axum 0.8、tower-http 0.7、notify 9、rand 0.10、sha2 0.11、toml 1、ureq 3、criterion 0.8、hashbrown 0.17；移除未使用的依赖。redb 保持 1.x（新版本更改了磁盘格式）
+
+### 以下为 0.1.9 之后、本版本之前已合入的改动
+
 ### Changed
 
 - **serde_yml → serde_yaml_ng** — 将 YAML 依赖从已停止维护的 `serde_yml 0.0.12` 迁移到 `serde_yaml_ng 0.10`（API 完全兼容，活跃维护分支）。涉及 crate：core、dsl、script、extension
