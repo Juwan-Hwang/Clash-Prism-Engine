@@ -1,22 +1,28 @@
-//! 沙箱安全配置
+//! 沙箱配置
 //!
-//! 定义 rquickjs 运行时的安全边界：
-//! - 禁止文件系统访问
-//! - 禁止网络访问（Config Plugin 通过引擎代理请求）
-//! - 禁止进程操作
-//! - 限制内存和执行时间
+//! ## 安全边界在哪里
 //!
-//! ## 集成状态
+//! 脚本运行在 QuickJS（rquickjs）中，隔离来自三件事：
+//! 1. **运行时本身没有宿主能力** — 没有文件系统、网络、子进程、模块加载 API；
+//!    脚本能用的只有 Prism 显式注入的 `config` / `utils` / `patch` / `store` /
+//!    `env` / `log`。
+//! 2. **运行时加固** — 执行前删除 `eval`，锁死所有 Function 构造器入口，
+//!    并把 `Reflect` / `Proxy` / `WebAssembly` 等全局名设为不可用。
+//! 3. **资源限制** — 内存上限、执行超时、中断检查（见 `ScriptLimits`）。
 //!
-//! `SandboxConfig` 已完全集成到 `ScriptRuntime`，通过以下方式生效：
-//! 1. **沙箱感知安全验证** — `runtime.rs::execute()` 根据 `allow_network` /
-//!    `allow_filesystem` 等标志在执行前进行词法级模式检测
-//! 2. **运行时全局对象加固** — `Object.defineProperty` per-property locking 阻止脚本修改/重新引入危险属性（兼容 quickjs-ng）
-//! 3. **rquickjs 内置限制** — 无文件系统/网络 API，内存上限，超时中断
-//! 4. **Builder 模式** — 通过 `ScriptRuntime::with_sandbox()` 或 `.sandbox()` 注入配置
+//! 执行前的静态检查（`ScriptRuntime::validate`）只用于尽早给出清晰的错误，
+//! 不是安全边界。
 //!
-//! 插件级别的细粒度权限控制通过 `permitted_plugins` 映射实现，
-//! 每个插件可拥有独立的 `SandboxConfig`。
+//! ## `allow_*` 标志的含义
+//!
+//! `SandboxConfig` 的 `allow_network` / `allow_filesystem` / `allow_child_process` /
+//! `allow_workers` **不会给脚本增加任何能力**：上面第 1 点决定了这些能力在
+//! 运行时里根本不存在。标志为 `false` 时，静态检查会额外拒绝提到对应 API 名称
+//! （如 `fetch(`、`XMLHttpRequest`）的脚本，以便给出明确报错；为 `true` 时跳过
+//! 这些检查，脚本调用这些 API 仍会在运行时失败。
+//!
+//! `permitted_plugins` 记录宿主授予各插件的权限，供宿主自己的权限 UI 和
+//! 决策使用（`is_plugin_permitted`）；脚本运行时不会读取它。
 
 use std::collections::HashMap;
 use std::sync::OnceLock;

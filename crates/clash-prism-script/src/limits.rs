@@ -45,10 +45,17 @@ pub struct ScriptLimits {
     /// 单字符串最大长度（防内存炸弹）
     pub max_string_length: usize,
 
-    /// Maximum loop iterations (防死循环, default 100_000)
+    /// 中断检查次数上限（防死循环，默认 100_000）。
+    ///
+    /// QuickJS 不会逐条字节码回调，而是大约每执行 1 万条字节码检查一次中断，
+    /// 所以这里计的是检查次数，不是循环迭代次数：默认值约等于 10 亿条字节码，
+    /// 实际通常先触发 `max_execution_time_ms`。字段名为兼容保留。
     pub max_loop_iterations: u64,
 
-    /// Maximum recursion depth (防栈溢出, default 32)
+    /// `Function.prototype.call` / `apply` 的最大嵌套深度（默认 32）。
+    ///
+    /// 普通的直接递归不受此项限制，由 QuickJS 的调用栈上限（默认 1 MiB）兜底，
+    /// 超出时脚本抛出 RangeError 并以失败结束。字段名为兼容保留。
     pub max_recursion_depth: u32,
 }
 

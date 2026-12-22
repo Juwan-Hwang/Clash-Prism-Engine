@@ -104,8 +104,9 @@ codegen-units = 1
 strip = true
 # Optimize binary size in addition to speed (good for CLI tools).
 opt-level = 3
-# Abort on panic: produces smaller binaries by removing unwinding code.
-panic = "abort"
+# Keep unwinding: the executor, cron scheduler and HTTP server isolate
+# failures with catch_unwind, which does nothing under panic = "abort".
+panic = "unwind"
 
 # ─── Patch: Local Development Override ──────────────────────
 # When developing locally (git clone), these entries override the

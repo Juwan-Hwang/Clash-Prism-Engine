@@ -104,79 +104,80 @@ impl std::fmt::Display for LogLevel {
 
 /// 沙箱加固脚本 — 在用户脚本执行前注入，删除危险全局属性并锁定原型链。
 ///
-/// ## 安全策略（5 层纵深防御）
+/// ## 做了什么
 ///
-/// 1. **词法验证**（validate()）：编译前拒绝 eval/Function/require 等危险标识符
-/// 2. **删除危险属性**：delete globalThis.eval/Function/require
-/// 3. **不可配置属性描述符**：Object.defineProperty 将危险属性设为 accessor（getter/setter 均抛异常）
-/// 4. **原型链 constructor 阻断**：对所有内置构造器的 prototype.constructor 设置不可配置 getter
-/// 5. **strict mode**：用户脚本在 'use strict' 下执行，禁止 arguments.callee、禁止未声明全局赋值
+/// 1. 保存 `Function.prototype.call/apply` 引用，供包装脚本统计调用嵌套深度。
+/// 2. **锁死所有 Function 构造器入口**：普通函数、async 函数、generator、
+///    async generator 的原型上的 `constructor` 都替换为一个只会抛错的函数，
+///    并设为不可写、不可配置。否则 `(()=>{}).constructor('...')()` 或
+///    `Object.getPrototypeOf(async function(){}).constructor` 都能拿回
+///    动态执行代码的能力（拼接属性名即可绕过任何词法检查）。
+/// 3. 删除 `eval` / `Function` / `require`，并把一组危险全局名定义为
+///    不可配置的访问器（读写都抛错），防止被重新引入。
+/// 4. 内置构造器的 `prototype.constructor` 改为只读、不可配置（保持原值，
+///    否则 `Array.prototype.concat/map` 等依赖 species 的方法会出错）。
+/// 5. 冻结 `JSON`（`execute_with_write` 依赖 `JSON.stringify` 提取结果）。
 ///
-/// 注意：不使用 Object.freeze(globalThis)，因为 quickjs-ng (rquickjs 0.9+)
-/// 中冻结 globalThis 会导致后续的 `var` 声明抛出异常（var 需要在全局对象上
-/// 创建属性，但 frozen 对象禁止添加新属性）。
-/// Per-property 锁定方案既允许正常变量声明，又能阻止危险属性的重新引入。
+/// 注意：不使用 `Object.freeze(globalThis)`，否则顶层 `var` 声明会失败。
 const SANDBOX_HARDENING_JS: &str = r#"
-                (function() {
-                    'use strict';
-                    // 在删除 Function 之前保存 Function.prototype 及其 call/apply 的引用。
-                    // quickjs-ng 中 delete globalThis.Function 后 Function 变为 undefined，
-                    // 导致 Function.prototype 不可访问。保存引用供包装脚本使用。
-                    globalThis.__prism_FnProto = Function.prototype;
-                    globalThis.__prism_origCall = Function.prototype.call;
-                    globalThis.__prism_origApply = Function.prototype.apply;
-                    // 删除危险的全局函数和构造器
-                    delete globalThis.eval;
-                    delete globalThis.Function;
-                    delete globalThis.require;
-                    // 限制 constructor 链访问（阻止 this.constructor.constructor('return process')() 等攻击）
-                    Object.defineProperty(globalThis, 'constructor', {
-                        get: function() { throw new Error('Sandbox: constructor access denied'); },
-                        configurable: false
-                    });
-                    // 遍历所有内置构造器，阻断原型链上的 constructor 访问
-                    var builtins = ['Object','Array','String','Number','Boolean','RegExp','Date','Error','TypeError','RangeError','SyntaxError','Map','Set','WeakMap','WeakSet','Promise','Symbol','JSON','Math','Reflect','Proxy','ArrayBuffer','DataView','Float32Array','Float64Array','Int8Array','Int16Array','Int32Array','Uint8Array','Uint16Array','Uint32Array','Uint8ClampedArray','BigInt','BigInt64Array','BigUint64Array'];
-                    for (var i = 0; i < builtins.length; i++) {
-                        try {
-                            var ctor = globalThis[builtins[i]];
-                            if (typeof ctor === 'function' && ctor.prototype) {
-                                Object.defineProperty(ctor.prototype, 'constructor', {
-                                    value: ctor,
-                                    writable: false,
-                                    configurable: false
-                                });
-                            }
-                        } catch(e) {}
-                    }
-                    // Per-property 锁定：对每个危险属性设置不可配置的 accessor property。
-                    // getter/setter 均抛异常，configurable: false 由 JS 引擎层面强制执行，
-                    // 即使脚本替换 Object.defineProperty 函数本身也无法绕过。
-                    //
-                    // 列表与 builtins 数组保持语义对齐：
-                    // - Node.js 环境危险 API：eval, Function, require, process, module, exports,
-                    //   __dirname, __filename, global, Buffer, child_process, fs, net, http, https, dlopen
-                    // - 沙箱逃逸向量：WebAssembly, Proxy, Symbol（可用于构造 Reflect.construct 等攻击链）
-                    var _dangerous = [
-                        'eval','Function','require','process','module','exports',
-                        '__dirname','__filename','global','Buffer',
-                        'child_process','fs','net','http','https','dlopen',
-                        'WebAssembly','Proxy','Symbol','Reflect'
-                    ];
-                    for (var k = 0; k < _dangerous.length; k++) {
-                        try {
-                            Object.defineProperty(globalThis, _dangerous[k], {
-                                get: function() { throw new Error('Sandbox: ' + _dangerous[k] + ' is permanently disabled'); },
-                                set: function() { throw new Error('Sandbox: re-introducing ' + _dangerous[k] + ' is permanently disabled'); },
-                                configurable: false,
-                                enumerable: false
-                            });
-                        } catch(e) {}
-                    }
-                    // 冻结 JSON 对象，防止脚本篡改 JSON.stringify
-                    // （execute_with_write 依赖 JSON.stringify 提取配置）
-                    if (globalThis.JSON) Object.freeze(globalThis.JSON);
-                })()
-            "#;
+(function() {
+    'use strict';
+    var FnProto = Function.prototype;
+    globalThis.__prism_FnProto = FnProto;
+    globalThis.__prism_origCall = FnProto.call;
+    globalThis.__prism_origApply = FnProto.apply;
+
+    var deniedCtor = function() {
+        throw new TypeError('Sandbox: dynamic code construction is disabled');
+    };
+    var fnProtos = [FnProto];
+    try { fnProtos.push(Object.getPrototypeOf(async function() {})); } catch (e) {}
+    try { fnProtos.push(Object.getPrototypeOf(function*() {})); } catch (e) {}
+    try { fnProtos.push(Object.getPrototypeOf(async function*() {})); } catch (e) {}
+    for (var f = 0; f < fnProtos.length; f++) {
+        Object.defineProperty(fnProtos[f], 'constructor', {
+            value: deniedCtor, writable: false, enumerable: false, configurable: false
+        });
+    }
+
+    delete globalThis.eval;
+    delete globalThis.Function;
+    delete globalThis.require;
+
+    Object.defineProperty(globalThis, 'constructor', {
+        value: undefined, writable: false, enumerable: false, configurable: false
+    });
+
+    var builtins = ['Object','Array','String','Number','Boolean','RegExp','Date','Error','TypeError','RangeError','SyntaxError','Map','Set','WeakMap','WeakSet','Promise','Symbol','ArrayBuffer','DataView','Float32Array','Float64Array','Int8Array','Int16Array','Int32Array','Uint8Array','Uint16Array','Uint32Array','Uint8ClampedArray','BigInt','BigInt64Array','BigUint64Array'];
+    for (var i = 0; i < builtins.length; i++) {
+        var ctor = globalThis[builtins[i]];
+        if (typeof ctor === 'function' && ctor.prototype) {
+            try {
+                Object.defineProperty(ctor.prototype, 'constructor', {
+                    value: ctor, writable: false, configurable: false
+                });
+            } catch (e) {}
+        }
+    }
+
+    var dangerous = [
+        'eval','Function','require','process','module','exports',
+        '__dirname','__filename','global','Buffer',
+        'child_process','fs','net','http','https','dlopen',
+        'WebAssembly','Proxy','Symbol','Reflect'
+    ];
+    dangerous.forEach(function(name) {
+        Object.defineProperty(globalThis, name, {
+            get: function() { throw new Error('Sandbox: ' + name + ' is disabled'); },
+            set: function() { throw new Error('Sandbox: ' + name + ' is disabled'); },
+            enumerable: false,
+            configurable: false
+        });
+    });
+
+    Object.freeze(JSON);
+})()
+"#;
 
 /// 清理沙箱加固阶段保存的临时全局变量
 const SANDBOX_CLEANUP_JS: &str = r#"delete globalThis.__prism_FnProto; delete globalThis.__prism_origCall; delete globalThis.__prism_origApply;"#;
@@ -235,10 +236,8 @@ impl SandboxedRuntime {
         let step_limit_flag = Arc::clone(&runtime.step_limit_hit);
         let recursion_limit_flag = Arc::clone(&runtime.recursion_limit_hit);
 
-        // NOTE (L-13): rquickjs 在每个 opcode 执行后调用此中断处理器，
-        // 因此 fetch_add 计数器会在每次 opcode 时触发。
-        // AtomicU64::fetch_add 是单条原子指令（x86_64 上为 lock xadd），
-        // 开销约 1-2ns，对于安全关键型沙箱环境此性能影响可接受。
+        // QuickJS 大约每执行 1 万条字节码（JS_INTERRUPT_COUNTER_INIT）才调用一次
+        // 中断处理器，所以 step 计数的是"中断检查次数"而不是 opcode 数。
         let handler: Box<dyn FnMut() -> bool + Send> = Box::new(move || {
             // 检查是否已超时
             if timeout_flag.load(Ordering::Acquire) {
@@ -417,7 +416,9 @@ fn build_wrapper_script(max_depth: u32, user_body: &str) -> String {
     try {
         __USER_BODY__
     } catch (e) {
-        return { success: false, error: String(e.stack || e.message || e) };
+        // QuickJS 的 e.stack 只有调用栈、不含错误消息，两者都要带上
+        var __msg = (e && e.name && e.message !== undefined) ? (e.name + ': ' + e.message) : String(e);
+        return { success: false, error: (e && e.stack) ? (__msg + '\n' + e.stack) : __msg };
     } finally {
         if (typeof __FnProto !== 'undefined' && typeof __origCall === 'function' && typeof __origApply === 'function') {
             __FnProto.call = __origCall;
@@ -555,19 +556,10 @@ impl ScriptRuntime {
         config: &serde_json::Value,
         script_name: &str,
     ) -> Result<(), String> {
-        // 生产环境中沙箱安全通过词法级检查和运行时加固代码保证，
-        // 此断言作为开发阶段的额外安全网。
-        debug_assert!(
-            self.sandbox.is_safe(),
-            "ScriptRuntime 要求沙箱处于 strict (safe) 模式。\
-             当前配置：allow_network={}, allow_filesystem={}, \
-             allow_child_process={}, allow_workers={}",
-            self.sandbox.allow_network,
-            self.sandbox.allow_filesystem,
-            self.sandbox.allow_child_process,
-            self.sandbox.allow_workers,
-        );
-
+        // 注意：allow_* 标志不会给脚本任何新能力（QuickJS 运行时本身没有
+        // 网络/文件/进程 API），只决定是否额外拦截对应的 API 名称。
+        // 这里不能用 debug_assert：宿主（如 GUI）允许用户切换这些开关，
+        // 在 debug 构建里断言失败会直接让宿主 panic。
         // 记录沙箱配置（trace 级别）
         tracing::trace!(
             script_name = script_name,
@@ -737,14 +729,8 @@ impl ScriptRuntime {
             let harden_result: std::result::Result<(), rquickjs::Error> =
                 ctx.eval(SANDBOX_HARDENING_JS);
             if let Err(e) = harden_result {
-                tracing::warn!(
-                    target = "clash_prism_script",
-                    error = %e,
-                    "Sandbox hardening 执行失败。\
-                     基础防护（词法验证 + Rust 中断处理器）仍然有效。\
-                     错误详情: {}",
-                    e
-                );
+                // 加固失败时拒绝执行（fail closed），绝不在未加固的环境里跑用户脚本
+                return Err(format!("沙箱初始化失败: {}", e));
             }
 
             // 包装用户脚本为带递归深度追踪的形式
@@ -937,14 +923,8 @@ impl ScriptRuntime {
             let harden_result: std::result::Result<(), rquickjs::Error> =
                 ctx.eval(SANDBOX_HARDENING_JS);
             if let Err(e) = harden_result {
-                tracing::warn!(
-                    target = "clash_prism_script",
-                    error = %e,
-                    "Sandbox hardening 执行失败。\
-                     基础防护（词法验证 + Rust 中断处理器）仍然有效。\
-                     错误详情: {}",
-                    e
-                );
+                // 加固失败时拒绝执行（fail closed），绝不在未加固的环境里跑用户脚本
+                return Err(format!("沙箱初始化失败: {}", e));
             }
 
             // 包装脚本：返回 { success, error, config }
@@ -1080,24 +1060,21 @@ return {{ success: true, config: __result }};"#,
         }
     }
 
-    /// Validate script static security (without executing it).
+    /// 静态检查脚本（不执行）。
     ///
-    /// ## Security Model (Lexical State Machine)
+    /// 这一层只负责**提前给出清晰的错误**，不是安全边界。安全边界是：
+    /// 1. QuickJS 本身不提供文件、网络、进程等宿主能力；
+    /// 2. 运行前注入的加固脚本（`SANDBOX_HARDENING_JS`）移除并锁死
+    ///    `eval`、各类 Function 构造器、`Reflect`、`Proxy` 等；
+    /// 3. 内存、执行时间、调用栈限制。
     ///
-    /// Uses **multi-layer detection** to prevent bypass via string obfuscation:
+    /// 检测项：
+    /// - 纯代码（已去掉字符串和注释）中出现被禁止的标识符；
+    /// - 以字面量方括号访问被禁止的属性（`this['eval']`）；
+    /// - 用字符串拼接拼出被禁止的名字（`'ev' + 'al'`）；
+    /// - 括号是否平衡、单行长度、明显的超大 `.repeat()` / `Array()`。
     ///
-    /// ### Layer 1: Raw substring check (fast path)
-    /// Catches obvious `eval()`, `require()`, etc.
-    ///
-    /// ### Layer 2: Lexical token analysis (anti-obfuscation)
-    /// Strips strings/comments first, then checks for dangerous tokens.
-    /// This catches: `const e='eval'; this[e](...)`, `` const x = "ev" + "al" ``, etc.
-    ///
-    /// ### Layer 3: Bracket-access property detection
-    /// Catches `this["eval"](...)`, `globalThis["Function"](...)`.
-    ///
-    /// ### Layer 4: Template literal construction
-    /// Catches `` `ev` + `al` `` patterns used to build forbidden names.
+    /// 动态拼出的属性名（如 `[...].join('')`）无法静态识别，由运行时加固兜底。
     pub fn validate(&self, script: &str) -> std::result::Result<(), String> {
         // Size check
         if script.len() > self.limits.max_script_size_bytes {
@@ -1108,33 +1085,35 @@ return {{ success: true, config: __result }};"#,
             ));
         }
 
-        // 将转义序列转换为实际字符后再进行后续所有层的检测。
+        // 将 \uXXXX / \xXX 转义还原为实际字符后再检测，防止转义混淆。
         let script: Box<str> = preprocess_unicode_escapes(script).into_boxed_str();
         let script: &str = &script;
 
-        // ═══ Layer 1: Raw substring check (fast path for obvious violations) ═══
-        // 因为加固代码（sandbox_hardening）依赖 globalThis 来删除危险属性和冻结全局对象。
-        // globalThis 的危险使用由 Layer 2 词法分析和运行时加固代码共同防护。
-        let raw_dangerous = [
-            ("import ", "不允许使用 import（无模块加载）"),
-            ("require(", "不允许使用 require（无模块加载）"),
-            ("eval(", "不允许使用 eval（安全隐患）"),
-            ("Function(", "不允许使用 Function 构造器（安全隐患）"),
-            ("process.", "不允许访问 process 对象"),
-            ("__proto__", "不允许访问 __proto__"),
-            ("constructor[", "不允许通过 constructor 访问原型链"),
-        ];
+        // 去掉字符串字面量与注释后的"纯代码"。
+        // 所有标识符级检测都只在纯代码上做：注释和普通字符串里出现
+        // `process`、`import`、`exec` 等单词不再导致误拦截。
+        let cleaned = strip_code_strings_and_comments(script);
 
-        for (pattern, hint) in &raw_dangerous {
-            if script.contains(pattern) {
-                return Err(format!("检测到危险代码 '{}': {}", pattern, hint));
+        // ═══ Layer 1: 危险标识符（纯代码，整词匹配） ═══
+        //
+        // 只保留在 QuickJS 中真实存在、或能用于动态执行代码的名字。
+        // `exec` / `spawn` / `fs.` / `path.` / `process` 等 Node.js 名称在本运行时
+        // 并不存在，拦截它们只会误伤正常脚本（如 `re.exec(s)`、`p.path`），因此移除。
+        // 真正的隔离由运行时加固（SANDBOX_HARDENING_JS）保证，本层仅为提前报错。
+        const FORBIDDEN_TOKENS: &[(&str, &str)] = &[
+            ("eval", "不允许使用 eval"),
+            ("Function", "不允许使用 Function 构造器"),
+            ("require", "不允许加载模块"),
+            ("import", "不允许加载模块"),
+            ("__proto__", "不允许访问 __proto__"),
+            ("WebAssembly", "不允许使用 WebAssembly"),
+            ("Reflect", "不允许使用 Reflect"),
+        ];
+        for &(token, hint) in FORBIDDEN_TOKENS {
+            if contains_token_as_word(&cleaned, token) {
+                return Err(format!("检测到被禁止的标识符 '{}': {}", token, hint));
             }
         }
-
-        // ═══ Layer 2: Lexical token analysis (string/comment-stripped) ═══
-        // Strip string literals and comments, then check the remaining "pure code"
-        // This defeats: const e='eval'; this[e](...)
-        let cleaned = strip_code_strings_and_comments(script);
 
         // ═══ Bracket balance check ═══
         {
@@ -1178,138 +1157,59 @@ return {{ success: true, config: __result }};"#,
             }
         }
 
-        // Dangerous identifiers that must not appear even as variable/function names
-        // Suggestion 注释说明：
-        // `exec`、`execSync`、`execFile`、`spawn`、`child_process`、`fs.`、`path.`、
-        // `net.`、`http.`、`https.`、`dlopen` 是 Node.js 特有的 API。
-        // 在 rquickjs 环境中这些标识符不会匹配到任何运行时对象（rquickjs 不提供 Node.js API），
-        // 但保留作为纵深防御：如果未来运行时环境变化（如嵌入 Node.js），这些检查可以防止绕过。
-        let lexical_forbidden = [
-            "eval",
-            "Function",
-            "require",
-            "import",
-            "process",
-            "globalThis",
-            "__proto__",
-            "constructor",
-            "spawn",
-            "exec",
-            "execSync",
-            "execFile",
-            "child_process",
-            "fs.",
-            "path.",
-            "net.",
-            "http.",
-            "https.",
-            "dlopen",
-            "WebAssembly",
-            "wasm",
-            "Reflect.construct",
-            "Reflect.set",
-            "Reflect.apply",
-            "Reflect.defineProperty",
-            "Reflect.setPrototypeOf",
-        ];
-
-        for &token in &lexical_forbidden {
-            // Use word-boundary-aware check on cleaned code
-            if contains_token_as_word(&cleaned, token) {
-                return Err(format!(
-                    "检测到危险标识符 '{}'（词法分析层，绕过字符串混淆无效）",
-                    token
-                ));
-            }
-        }
-
-        // ═══ Layer 3: Bracket-access property detection ═══
-        // Catches this["eval"], this["Function"], globalThis["eval"], etc.
-        // Check original script (strings inside brackets are meaningful here)
+        // ═══ Layer 2: 方括号字面量属性访问 ═══
+        // 例如 this['eval']、obj["constructor"]。这里必须看原始脚本（含字符串）。
         static BRACKET_ACCESS: OnceLock<regex::Regex> = OnceLock::new();
         let bracket_access = BRACKET_ACCESS.get_or_init(|| {
-            regex::Regex::new(r#"\[(?:"|')(?:eval|Function|process|require|import|__proto__|spawn|exec|child_process|fs|dlopen|WebAssembly|Reflect)(?:"|')\]"#).expect("BRACKET_ACCESS regex compilation must succeed")
+            regex::Regex::new(
+                r#"\[\s*(?:"|'|`)(?:eval|Function|require|import|__proto__|constructor|WebAssembly|Reflect)(?:"|'|`)\s*\]"#,
+            )
+            .expect("BRACKET_ACCESS regex compilation must succeed")
         });
         if bracket_access.is_match(script) {
-            return Err("检测到方括号属性访问尝试调用危险函数（如 this['eval']）".into());
+            return Err("检测到以方括号访问被禁止的属性（如 this['eval']）".into());
         }
 
-        // ═══ Layer 4: Template literal construction detection ═══
-        // 检测 `${...eval...}` 或 `${...Function...}` 等模式（在 `${}` 内部检查是否包含危险标识符）
-        static TEMPLATE_CONSTRUCT: OnceLock<regex::Regex> = OnceLock::new();
-        let template_construct = TEMPLATE_CONSTRUCT.get_or_init(|| {
-            regex::Regex::new(
-                r#"`[^`]*\$\{[^}]*?(?:eval|Function|process|require|import|__proto__|spawn|exec|child_process|dlopen|WebAssembly)[^}]*?\}[^`]*`"#
-            ).expect("TEMPLATE_CONSTRUCT regex compilation must succeed")
-        });
-        if template_construct.is_match(script) {
-            return Err("检测到模板字面量中可能包含危险函数调用".into());
-        }
-
-        // ═══ Layer 4.5: Template literal concatenation detection ═══
-        // Detects patterns like `ev` + `al` which construct dangerous identifiers
-        // by concatenating template literals (or string literals) with the `+` operator.
-        // 例如：`e` + `v` + `a` + `l` → "eval"
+        // ═══ Layer 3: 字符串拼接构造被禁止的名字 ═══
+        // 例如 'ev' + 'al'、`con` + `structor`。只检查拼接产生的结果本身，
+        // 不再对整份脚本做整词扫描（那会把注释和普通字符串一并误拦）。
         static TEMPLATE_CONCAT: OnceLock<regex::Regex> = OnceLock::new();
         let template_concat = TEMPLATE_CONCAT.get_or_init(|| {
             regex::Regex::new(
                 r#"(?:`[^`]{1,20}`|'[^']{1,20}'|"[^"]{1,20}")\s*\+\s*(?:`[^`]{1,20}`|'[^']{1,20}'|"[^"]{1,20}")"#
             ).expect("TEMPLATE_CONCAT regex compilation must succeed")
         });
-
-        // 迭代合并：反复查找并替换拼接模式，直到无法再合并
-        // 每次迭代将 "str1" + "str2" 替换为 "str1str2"，最多迭代 10 次
-        let mut merged_script = script.to_string();
-        for _ in 0..10 {
-            if let Some(caps) = template_concat.captures(&merged_script) {
-                let full_match = caps.get(0).map(|m| m.as_str()).unwrap_or("");
-                let parts: Vec<&str> = full_match.split('+').collect();
-                let concatenated: String = parts
-                    .iter()
-                    .map(|p| {
-                        p.trim()
-                            .trim_start_matches('`')
-                            .trim_end_matches('`')
-                            .trim_start_matches('\'')
-                            .trim_end_matches('\'')
-                            .trim_start_matches('"')
-                            .trim_end_matches('"')
-                    })
-                    .collect();
-                // 将合并结果替换回脚本（用引号包裹以保持语法合法性）
-                let replacement = format!("\"{}\"", concatenated);
-                merged_script = merged_script.replacen(full_match, &replacement, 1);
-            } else {
-                break;
-            }
-        }
-
-        // 对最终合并后的脚本检查是否包含危险标识符
-        let dangerous_targets = [
+        const CONCAT_TARGETS: &[&str] = &[
             "eval",
             "Function",
-            "process",
             "require",
             "import",
             "__proto__",
             "constructor",
-            "spawn",
-            "exec",
-            "child_process",
-            "dlopen",
             "WebAssembly",
-            "wasm",
             "Reflect",
         ];
-        for target in &dangerous_targets {
-            // 在合并后的脚本中检查是否出现了完整的危险标识符
-            // 使用 contains_token_as_word 确保是完整标识符而非子串
-            if contains_token_as_word(&merged_script, target) {
+        let mut merged_script = script.to_string();
+        for _ in 0..10 {
+            let Some(m) = template_concat.find(&merged_script) else {
+                break;
+            };
+            let full_match = m.as_str().to_string();
+            let concatenated: String = full_match
+                .split('+')
+                .map(|p| p.trim().trim_matches(|c| c == '`' || c == '\'' || c == '"'))
+                .collect();
+            if CONCAT_TARGETS
+                .iter()
+                .any(|t| contains_token_as_word(&concatenated, t))
+            {
                 return Err(format!(
-                    "检测到通过字符串/模板字面量拼接构造危险标识符 '{}'",
-                    target
+                    "检测到通过字符串拼接构造被禁止的名字 '{}'",
+                    concatenated
                 ));
             }
+            merged_script =
+                merged_script.replacen(&full_match, &format!("\"{}\"", concatenated), 1);
         }
 
         // Single-line length check (prevent memory bombs)
@@ -1329,7 +1229,7 @@ return {{ success: true, config: __result }};"#,
             regex::Regex::new(r#"\.repeat\(\s*(\d+)\s*\)"#)
                 .expect("REPEAT_PATTERN regex compilation must succeed")
         });
-        for cap in repeat_re.captures_iter(script) {
+        for cap in repeat_re.captures_iter(&cleaned) {
             if let Some(m) = cap.get(1)
                 && let Ok(count) = m.as_str().parse::<usize>()
             {
@@ -1349,7 +1249,7 @@ return {{ success: true, config: __result }};"#,
             regex::Regex::new(r#"Array\(\s*(\d+)\s*\)"#)
                 .expect("ARRAY_FILL_PATTERN regex compilation must succeed")
         });
-        for cap in array_fill_re.captures_iter(script) {
+        for cap in array_fill_re.captures_iter(&cleaned) {
             if let Some(m) = cap.get(1)
                 && let Ok(size) = m.as_str().parse::<usize>()
                 && size > self.limits.max_string_length
@@ -1713,9 +1613,13 @@ mod tests {
     // ═══ Layer 2: Lexical token analysis ═══
 
     #[test]
-    fn validate_rejects_process_exit() {
+    fn process_is_not_reachable_at_runtime() {
+        // `process` 不存在于 QuickJS；静态检查不再拦截这个常见单词，
+        // 但运行时访问会直接抛错。
         let rt = ScriptRuntime::new();
-        assert!(rt.validate("process.exit()").is_err());
+        assert!(rt.validate("process.exit()").is_ok());
+        let r = rt.execute("process.exit()", "t", &serde_json::json!({}));
+        assert!(!r.success);
     }
 
     #[test]
@@ -1743,14 +1647,14 @@ mod tests {
     }
 
     #[test]
-    fn validate_rejects_string_obfuscated_eval() {
+    fn validate_allows_eval_inside_string_data() {
         let rt = ScriptRuntime::new();
-        // "const e = 'eval'; e" — after string stripping, the lexical analyzer
-        // detects the obfuscated eval pattern and rejects it.
+        // 字符串里出现 eval 只是数据，不是代码；静态检查放行，
+        // 运行时 globalThis[e] 也拿不到任何东西。
         let result = rt.validate("const e = 'eval'; e");
         assert!(
-            result.is_err(),
-            "String-obfuscated eval should be rejected by lexical analysis"
+            result.is_ok(),
+            "a string containing 'eval' is data, not code"
         );
     }
 
@@ -1872,15 +1776,17 @@ mod tests {
     }
 
     #[test]
-    fn validate_rejects_spawn() {
+    fn spawn_fails_at_runtime() {
         let rt = ScriptRuntime::new();
-        assert!(rt.validate("spawn('ls')").is_err());
+        let r = rt.execute("spawn('ls')", "t", &serde_json::json!({}));
+        assert!(!r.success);
     }
 
     #[test]
-    fn validate_rejects_exec() {
+    fn exec_fails_at_runtime() {
         let rt = ScriptRuntime::new();
-        assert!(rt.validate("exec('whoami')").is_err());
+        let r = rt.execute("exec('whoami')", "t", &serde_json::json!({}));
+        assert!(!r.success);
     }
 
     #[test]
@@ -1890,9 +1796,10 @@ mod tests {
     }
 
     #[test]
-    fn validate_rejects_dlopen() {
+    fn dlopen_fails_at_runtime() {
         let rt = ScriptRuntime::new();
-        assert!(rt.validate("process.dlopen(module)").is_err());
+        let r = rt.execute("process.dlopen(module)", "t", &serde_json::json!({}));
+        assert!(!r.success);
     }
 
     #[test]
