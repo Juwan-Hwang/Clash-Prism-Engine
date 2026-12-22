@@ -4,7 +4,6 @@
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](https://opensource.org/licenses/Apache-2.0)
 [![Rust](https://img.shields.io/badge/rust-1.88+-orange.svg)](https://www.rust-lang.org/)
 [![CI](https://github.com/Juwan-Hwang/Clash-Prism-Engine/actions/workflows/ci.yml/badge.svg)](https://github.com/Juwan-Hwang/Clash-Prism-Engine/actions/workflows/ci.yml)
-[![Tests](https://img.shields.io/badge/tests-825%20passed-success.svg)]()
 
 > **Prism**：多源输入经统一中间层折射，输出精确、可追溯的最终配置。
 
@@ -25,13 +24,13 @@
 
 | 能力 | 说明 |
 |------|------|
-| 📝 **声明式配置** | 用 `.prism.yaml` DSL 描述"想要什么"，引擎自动计算最终配置 |
-| 🔀 **8 种操作** | `$filter` / `$remove` / `$transform` / `$default` / `$prepend` / `$append` / 深度合并 / `$override` |
-| 📊 **变更追踪** | 每次编译输出精确统计：+N 条规则、-M 条规则、~K 条修改 |
-| 🔌 **插件扩展** | JavaScript 脚本 + 插件系统，支持自定义逻辑 |
-| 🖥️ **GUI 集成** | 提供 `PrismHost` trait，Tauri / Electron 客户端 ~100 行代码接入 |
-| 🌐 **HTTP API** | 内置 REST 服务器，GUI 客户端通过 API 调用引擎 |
-| 👁️ **文件监听** | 自动监听 `.prism.yaml` 变更，实时重新编译 |
+| **声明式配置** | 用 `.prism.yaml` DSL 描述"想要什么"，引擎自动计算最终配置 |
+| **8 种操作** | `$filter` / `$remove` / `$transform` / `$default` / `$prepend` / `$append` / 深度合并 / `$override` |
+| **变更追踪** | 每次编译输出精确统计：+N 条规则、-M 条规则、~K 条修改 |
+| **插件扩展** | JavaScript 脚本 + 插件系统，支持自定义逻辑 |
+| **GUI 集成** | 提供 `PrismHost` trait，Tauri / Electron 客户端 ~100 行代码接入 |
+| **HTTP API** | 内置 REST 服务器，GUI 客户端通过 API 调用引擎 |
+| **文件监听** | 自动监听 `.prism.yaml` 变更，实时重新编译 |
 
 ## 谁在使用它？
 
@@ -43,7 +42,7 @@ Prism Engine 有两种使用方式：
 
 ```toml
 [dependencies]
-clash-prism-extension = "0.1.9"
+clash-prism-extension = "0.2"
 ```
 
 实现 `PrismHost` trait（4 个必须方法），即可获得完整的配置管理能力：
@@ -95,7 +94,9 @@ prism-cli apply --config ./config.yaml --prism-dir ./prism
 prism-cli apply --config ./config.yaml --prism-dir ./prism --verbose
 
 # 启动 HTTP 服务（GUI 客户端通过 API 调用）
+# 默认开启认证：未指定 --api-key 时会随机生成并写入 ./prism/.prism-api-key
 prism-cli serve --port 9097 --config ./config.yaml --prism-dir ./prism
+# 请求时带上：Authorization: Bearer <key>
 
 # 验证 DSL 语法
 prism-cli check rules.prism.yaml
@@ -126,7 +127,7 @@ prism-cli status --prism-dir ./prism
 ```yaml
 proxies:
   # 第 1 步：过滤 — 只保留 SS 且服务器名包含 "US" 的节点
-  $filter: "type == 'ss' && server.contains('US')"
+  $filter: "p.type == 'ss' && p.server.includes('US')"
 
   # 第 2 步：前置插入 — 在剩余节点最前面添加自己的代理
   $prepend:
@@ -156,16 +157,15 @@ prism-cli apply --config ./config.yaml --prism-dir ./prism
 输出：
 
 ```
-⚡ Prism Engine Apply
-
-📊 编译统计:
-  总 Patch 数: 3
-  成功: 3
+  [ok] Config reloaded: 配置已写入
+编译统计:
+  总 Patch 数: 4
+  成功: 4
   跳过: 0
-  新增规则: 2
-  删除规则: 0
-  修改规则: 0
-  总耗时: 142μs (平均 47μs/patch)
+  新增条目: 3
+  删除条目: 1
+  修改条目: 0
+  总耗时: <n>μs (平均 <n>μs/patch)
 ```
 
 最终 `config.yaml` 被自动更新：过滤后的代理列表 + 你的自定义代理 + 新的规则顺序。
@@ -192,7 +192,7 @@ proxies:
 
 - **8 个 DSL 操作** — 固定执行顺序：`$filter` → `$remove` → `$transform` → `$default` → `$prepend` → `$append` → 深度合并 → `$override`
 - **统一 Patch IR** — 所有输入编译为统一的中间表示，支持字段溯源和步骤回放
-- **JavaScript 脚本引擎** — rquickjs (QuickJS-NG) 沙箱，ES2023+，5 层静态验证 + 5 层运行时加固
+- **JavaScript 脚本引擎** — rquickjs (QuickJS-NG) 沙箱，ES2023+；运行时加固锁死 eval 与所有 Function 构造器入口，静态检查只扫描代码本身（不扫注释和字符串）
 - **插件系统** — 6 种组件（patches / scripts / hooks / templates / scorers / validators），8+1 生命周期钩子
 - **Smart Selector** — EMA 评分（P90 延迟 + 成功率 + 稳定性），自适应测速调度
 - **4 层作用域** — Global → Profile → Scoped → Runtime，Profile 级并发执行
@@ -283,12 +283,13 @@ proxies:
 
 | 措施 | 说明 |
 |------|------|
-| 脚本沙箱 | 5 层静态验证 + 5 层运行时加固 |
+| 脚本沙箱 | QuickJS 无宿主 I/O 能力 + 运行时加固（eval / Function 构造器 / Reflect / Proxy 不可用）+ 内存与超时限制 |
 | Unicode 安全 | NFKC 归一化 + 危险字符移除 + BOM 感知 |
 | 路径遍历防护 | canonicalize + 前缀检查 |
 | ReDoS 防护 | DFA size limit + LRU 正则缓存 |
 | 原子文件写入 | tmp + sync_all + rename |
-| 常量时间比较 | API key 认证防时序攻击 |
+| HTTP API 认证 | 默认开启；未指定密钥时随机生成并写入 `<prism-dir>/.prism-api-key`；常量时间比较 |
+| 跨域与 DNS rebinding | 默认不允许跨域（`--allowed-origins` 显式放行）；本机绑定时校验 Host 头 |
 | HTTP 速率限制 | 滑动窗口 60 req/60s per IP |
 
 安全漏洞请参阅 [SECURITY.md](SECURITY.md)。

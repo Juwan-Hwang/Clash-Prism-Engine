@@ -19,7 +19,7 @@ members = [
 exclude = ["fuzz", "benches"]
 
 [workspace.package]
-version = "0.1.3"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.88"
 license = "Apache-2.0"
@@ -27,6 +27,13 @@ authors = ["Juwan Hwang (黄治文)"]
 repository = "https://github.com/Juwan-Hwang/Clash-Prism-Engine"
 
 [workspace.dependencies]
+# Internal crates (all released together under the workspace version)
+clash-prism-core = { path = "crates/clash-prism-core", version = "0.2.0" }
+clash-prism-dsl = { path = "crates/clash-prism-dsl", version = "0.2.0" }
+clash-prism-script = { path = "crates/clash-prism-script", version = "0.2.0" }
+clash-prism-plugin = { path = "crates/clash-prism-plugin", version = "0.2.0" }
+clash-prism-extension = { path = "crates/clash-prism-extension", version = "0.2.0" }
+
 # Async runtime (minimal features: only what rquickjs actually needs)
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "sync", "macros", "time", "io-util", "signal"] }
 
@@ -107,15 +114,3 @@ opt-level = 3
 # Keep unwinding: the executor, cron scheduler and HTTP server isolate
 # failures with catch_unwind, which does nothing under panic = "abort".
 panic = "unwind"
-
-# ─── Patch: Local Development Override ──────────────────────
-# When developing locally (git clone), these entries override the
-# crates.io version dependencies with local path dependencies.
-# `cargo publish` automatically ignores [patch] — no action needed.
-[patch.crates-io]
-clash-prism-core = { path = "crates/clash-prism-core" }
-clash-prism-dsl = { path = "crates/clash-prism-dsl" }
-clash-prism-script = { path = "crates/clash-prism-script" }
-clash-prism-smart = { path = "crates/clash-prism-smart" }
-clash-prism-plugin = { path = "crates/clash-prism-plugin" }
-clash-prism-extension = { path = "crates/clash-prism-extension" }

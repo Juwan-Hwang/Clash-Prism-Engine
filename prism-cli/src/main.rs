@@ -244,10 +244,10 @@ impl clash_prism_extension::PrismHost for CliHost {
                 removed,
                 modified,
             } => {
-                println!("  → Rules changed: +{} -{} ~{}", added, removed, modified);
+                println!("  Rules changed: +{} -{} ~{}", added, removed, modified);
             }
             clash_prism_extension::PrismEvent::WatcherEvent { file, change_type } => {
-                println!("  ⟳ File changed [{}]: {}", change_type, file);
+                println!("  File changed [{}]: {}", change_type, file);
             }
             clash_prism_extension::PrismEvent::WatcherStatus {
                 running,
@@ -346,9 +346,9 @@ fn cmd_apply(
                 println!("  总 Patch 数: {}", result.stats.total_patches);
                 println!("  成功: {}", result.stats.succeeded);
                 println!("  跳过: {}", result.stats.skipped);
-                println!("  新增规则: {}", result.stats.total_added);
-                println!("  删除规则: {}", result.stats.total_removed);
-                println!("  修改规则: {}", result.stats.total_modified);
+                println!("  新增条目: {}", result.stats.total_added);
+                println!("  删除条目: {}", result.stats.total_removed);
+                println!("  修改条目: {}", result.stats.total_modified);
                 println!(
                     "  总耗时: {}μs (平均 {}μs/patch)",
                     result.stats.total_duration_us, result.stats.avg_duration_us

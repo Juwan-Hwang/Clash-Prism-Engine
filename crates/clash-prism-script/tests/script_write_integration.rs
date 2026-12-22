@@ -49,23 +49,26 @@ fn integration_script_patch_pipeline() {
     });
 
     let script_result = runtime.execute_with_write(script, "integration-pipeline", &base_config);
-    
+
     assert!(script_result.success, "Script should execute successfully");
     assert!(script_result.config_modified, "Config should be modified");
-    
-    let modified_config = script_result.modified_config.expect("Should have modified config");
-    
+
+    let modified_config = script_result
+        .modified_config
+        .expect("Should have modified config");
+
     // Step 2: 验证修改后的配置可以被序列化和反序列化
     let config_yaml = serde_yaml_ng::to_string(&modified_config).expect("Should serialize to YAML");
-    let reparsed: serde_json::Value = serde_yaml_ng::from_str(&config_yaml).expect("Should parse back from YAML");
-    
+    let reparsed: serde_json::Value =
+        serde_yaml_ng::from_str(&config_yaml).expect("Should parse back from YAML");
+
     assert_eq!(reparsed["port"], 9090);
     assert_eq!(reparsed["dns"]["enable"], true);
     assert_eq!(reparsed["proxies"].as_array().unwrap().len(), 1);
-    
+
     // Step 3: 使用 Patch 系统进一步修改
     let mut executor = PatchExecutor::new();
-    
+
     // 创建一个 Patch 来添加更多配置
     let patch = Patch::new(
         PatchSource::builtin(),
@@ -77,14 +80,14 @@ fn integration_script_patch_pipeline() {
             "stack": "mixed"
         }),
     );
-    
+
     let final_result = executor.execute_owned(reparsed, &[patch]);
     assert!(final_result.is_ok(), "Patch execution should succeed");
-    
+
     let final_config = final_result.unwrap();
-    assert_eq!(final_config["port"], 9090);  // 脚本修改的值
-    assert_eq!(final_config["dns"]["enable"], true);  // 脚本添加的 DNS
-    assert_eq!(final_config["tun"]["enable"], true);  // Patch 添加的 TUN
+    assert_eq!(final_config["port"], 9090); // 脚本修改的值
+    assert_eq!(final_config["dns"]["enable"], true); // 脚本添加的 DNS
+    assert_eq!(final_config["tun"]["enable"], true); // Patch 添加的 TUN
 }
 
 /// 集成测试：多脚本顺序执行
@@ -106,12 +109,12 @@ fn integration_multiple_scripts_sequential() {
             return config;
         }
     "#;
-    
+
     let result1 = runtime.execute_with_write(script1, "script-1", &base_config);
     assert!(result1.success);
     let config1 = result1.modified_config.unwrap();
     assert!(config1.get("dns").is_some());
-    
+
     // 脚本 2: 在脚本 1 的基础上添加 TUN
     let script2 = r#"
         function main(config) {
@@ -121,16 +124,16 @@ fn integration_multiple_scripts_sequential() {
             return config;
         }
     "#;
-    
+
     let result2 = runtime.execute_with_write(script2, "script-2", &config1);
     assert!(result2.success);
     let config2 = result2.modified_config.unwrap();
-    
+
     // 验证两个脚本的修改都生效
     assert!(config2.get("dns").is_some());
-    assert_eq!(config2["dns"]["nameserver"][0], "8.8.8.8");  // 脚本 1 的修改
-    assert_eq!(config2["dns"]["enhanced-mode"], "fake-ip");  // 脚本 2 的修改
-    assert!(config2.get("tun").is_some());  // 脚本 2 的添加
+    assert_eq!(config2["dns"]["nameserver"][0], "8.8.8.8"); // 脚本 1 的修改
+    assert_eq!(config2["dns"]["enhanced-mode"], "fake-ip"); // 脚本 2 的修改
+    assert!(config2.get("tun").is_some()); // 脚本 2 的添加
 }
 
 /// 集成测试：脚本错误不应破坏后续处理
@@ -152,11 +155,13 @@ fn integration_script_error_isolation() {
             return config;
         }
     "#;
-    
+
     let result1 = runtime.execute_with_write(script1, "ok-script", &base_config);
     assert!(result1.success);
     assert!(result1.config_modified);
-    let config_after_script1 = result1.modified_config.expect("Script 1 should return modified config");
+    let config_after_script1 = result1
+        .modified_config
+        .expect("Script 1 should return modified config");
 
     // 脚本 2: 抛出错误
     let script2 = r#"
@@ -181,7 +186,12 @@ fn integration_script_error_isolation() {
     let result3 = runtime.execute_with_write(script3, "recovery-script", &config_after_script1);
     assert!(result3.success);
     assert!(result3.config_modified);
-    assert_eq!(result3.modified_config.expect("Script 3 should return config")["port"], 9999);
+    assert_eq!(
+        result3
+            .modified_config
+            .expect("Script 3 should return config")["port"],
+        9999
+    );
 }
 
 /// 集成测试：复杂真实场景 - 代理分组和规则处理
@@ -291,23 +301,27 @@ fn integration_real_world_scenario() {
     "#;
 
     let result = runtime.execute_with_write(auto_group_script, "auto-group", &subscription_config);
-    
+
     assert!(result.success, "Script should succeed: {:?}", result.error);
     assert!(result.config_modified, "Config should be modified");
-    
+
     let modified = result.modified_config.unwrap();
-    
+
     // 验证地区分组
     let groups = modified["proxy-groups"].as_array().unwrap();
     assert!(groups.iter().any(|g| g["name"] == "🇭🇰 Hong Kong"));
     assert!(groups.iter().any(|g| g["name"] == "🇯🇵 Japan"));
     assert!(groups.iter().any(|g| g["name"] == "🇺🇸 United States"));
     assert!(groups.iter().any(|g| g["name"] == "🌐 Auto Select"));
-    
+
     // 验证规则更新
     let rules = modified["rules"].as_array().unwrap();
-    assert!(rules.iter().any(|r| r.as_str().unwrap().contains("🌐 Auto Select")));
-    
+    assert!(
+        rules
+            .iter()
+            .any(|r| r.as_str().unwrap().contains("🌐 Auto Select"))
+    );
+
     // 验证原始分组仍然存在
     assert!(groups.iter().any(|g| g["name"] == "🚀 Select"));
 }
@@ -347,16 +361,19 @@ fn integration_config_validation() {
     "#;
 
     let minimal_config = json!({});
-    
+
     let result = runtime.execute_with_write(script, "validation", &minimal_config);
-    
+
     assert!(result.success);
     assert!(result.config_modified);
-    
+
     let modified = result.modified_config.unwrap();
-    
+
     // 验证必需字段
     assert!(modified.get("port").is_some(), "Should have port");
-    assert!(modified.get("proxy-groups").is_some(), "Should have proxy-groups");
+    assert!(
+        modified.get("proxy-groups").is_some(),
+        "Should have proxy-groups"
+    );
     assert!(modified.get("rules").is_some(), "Should have rules");
 }

@@ -1,10 +1,10 @@
 //! clash-prism-smart 集成测试 — SmartConfig / SmartScorer / AdaptiveScheduler
 
+use clash_prism_smart::config::SchedulerConfig;
 use clash_prism_smart::config::SmartConfig;
 use clash_prism_smart::history::NodeHistory;
-use clash_prism_smart::scorer::{DecayConfig, ScoreWeights, SmartScorer};
-use clash_prism_smart::config::SchedulerConfig;
 use clash_prism_smart::scheduler::AdaptiveScheduler;
+use clash_prism_smart::scorer::{DecayConfig, ScoreWeights, SmartScorer};
 
 // ══════════════════════════════════════════════════════════
 // SmartConfig::from_toml() + validate()
@@ -45,7 +45,9 @@ tolerance = 50
     assert!(config.scheduler.adaptive);
     assert!(config.proxy_groups.contains_key("auto"));
     // validate() should pass
-    config.validate().expect("valid config should pass validation");
+    config
+        .validate()
+        .expect("valid config should pass validation");
 }
 
 #[test]
@@ -85,7 +87,8 @@ base_interval_secs = 0
     let config = SmartConfig::from_toml(toml).unwrap();
     let err = config.validate().unwrap_err();
     assert!(
-        err.iter().any(|e| e.contains("base_interval_secs must be > 0")),
+        err.iter()
+            .any(|e| e.contains("base_interval_secs must be > 0")),
         "zero interval error: {:?}",
         err
     );
@@ -95,7 +98,9 @@ base_interval_secs = 0
 fn test_smart_config_validate_default_weights() {
     // 默认权重 0.4 + 0.4 + 0.2 = 1.0 → 通过
     let config = SmartConfig::default();
-    config.validate().expect("default weights should sum to 1.0");
+    config
+        .validate()
+        .expect("default weights should sum to 1.0");
 }
 
 // ══════════════════════════════════════════════════════════

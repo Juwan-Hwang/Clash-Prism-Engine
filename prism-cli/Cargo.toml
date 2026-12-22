@@ -10,11 +10,11 @@ name = "prism-cli"
 path = "src/main.rs"
 
 [dependencies]
-clash-prism-core = { path = "../crates/clash-prism-core", features = ["watcher", "http-reload"] }
-clash-prism-dsl = { path = "../crates/clash-prism-dsl" }
-clash-prism-script = { path = "../crates/clash-prism-script" }
-clash-prism-plugin = { path = "../crates/clash-prism-plugin" }
-clash-prism-extension = { path = "../crates/clash-prism-extension", features = ["watcher"] }
+clash-prism-core = { workspace = true, features = ["watcher", "http-reload"] }
+clash-prism-dsl = { workspace = true }
+clash-prism-script = { workspace = true }
+clash-prism-plugin = { workspace = true }
+clash-prism-extension = { workspace = true, features = ["watcher"] }
 
 serde_json = { workspace = true }
 serde_yaml_ng = { workspace = true }

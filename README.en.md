@@ -4,7 +4,6 @@
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](https://opensource.org/licenses/Apache-2.0)
 [![Rust](https://img.shields.io/badge/rust-1.88+-orange.svg)](https://www.rust-lang.org/)
 [![CI](https://github.com/Juwan-Hwang/Clash-Prism-Engine/actions/workflows/ci.yml/badge.svg)](https://github.com/Juwan-Hwang/Clash-Prism-Engine/actions/workflows/ci.yml)
-[![Tests](https://img.shields.io/badge/tests-825%20passed-success.svg)]()
 
 > **Prism**: Multiple input sources refracted through a unified intermediate layer, producing precise, traceable final configurations.
 
@@ -25,13 +24,13 @@ It solves a core problem: **how to manage and transform proxy configurations dec
 
 | Capability | Description |
 |------------|-------------|
-| 📝 **Declarative Config** | Describe "what you want" in `.prism.yaml` DSL, the engine computes the final config |
-| 🔀 **8 Operations** | `$filter` / `$remove` / `$transform` / `$default` / `$prepend` / `$append` / Deep Merge / `$override` |
-| 📊 **Change Tracking** | Precise stats per compilation: +N rules, -M rules, ~K modifications |
-| 🔌 **Plugin System** | JavaScript scripts + plugin system for custom logic |
-| 🖥️ **GUI Integration** | `PrismHost` trait — ~100 lines to integrate into Tauri / Electron clients |
-| 🌐 **HTTP API** | Built-in REST server for GUI clients to call the engine via API |
-| 👁️ **File Watching** | Auto-watch `.prism.yaml` changes and recompile in real-time |
+| **Declarative Config** | Describe "what you want" in `.prism.yaml` DSL, the engine computes the final config |
+| **8 Operations** | `$filter` / `$remove` / `$transform` / `$default` / `$prepend` / `$append` / Deep Merge / `$override` |
+| **Change Tracking** | Precise stats per compilation: +N rules, -M rules, ~K modifications |
+| **Plugin System** | JavaScript scripts + plugin system for custom logic |
+| **GUI Integration** | `PrismHost` trait — ~100 lines to integrate into Tauri / Electron clients |
+| **HTTP API** | Built-in REST server for GUI clients to call the engine via API |
+| **File Watching** | Auto-watch `.prism.yaml` changes and recompile in real-time |
 
 ## Who uses it?
 
@@ -43,7 +42,7 @@ If you're building a mihomo / Clash GUI client (e.g., a Tauri app), embed Prism 
 
 ```toml
 [dependencies]
-clash-prism-extension = "0.1.9"
+clash-prism-extension = "0.2"
 ```
 
 Implement the `PrismHost` trait (4 required methods) to get full configuration management:
@@ -96,6 +95,8 @@ prism-cli apply --config ./config.yaml --prism-dir ./prism --verbose
 
 # Start HTTP server (GUI clients call via API)
 prism-cli serve --port 9097 --config ./config.yaml --prism-dir ./prism
+# Auth is on by default: without --api-key a random key is written to ./prism/.prism-api-key
+# Send it as: Authorization: Bearer <key>
 
 # Validate DSL syntax
 prism-cli check rules.prism.yaml
@@ -126,7 +127,7 @@ Create `prism/rules.prism.yaml`:
 ```yaml
 proxies:
   # Step 1: Filter — keep only SS nodes with "US" in server name
-  $filter: "type == 'ss' && server.contains('US')"
+  $filter: "p.type == 'ss' && p.server.includes('US')"
 
   # Step 2: Prepend — add your proxy at the top
   $prepend:
@@ -156,16 +157,15 @@ prism-cli apply --config ./config.yaml --prism-dir ./prism
 Output:
 
 ```
-⚡ Prism Engine Apply
-
-📊 Compile stats:
-  Total patches: 3
-  Succeeded: 3
-  Skipped: 0
-  Rules added: 2
-  Rules removed: 0
-  Rules modified: 0
-  Total time: 142μs (avg 47μs/patch)
+  [ok] Config reloaded: 配置已写入
+编译统计:
+  总 Patch 数: 4
+  成功: 4
+  跳过: 0
+  新增条目: 3
+  删除条目: 1
+  修改条目: 0
+  总耗时: <n>μs (平均 <n>μs/patch)
 ```
 
 The final `config.yaml` is automatically updated: filtered proxy list + your custom proxy + new rule order.
@@ -192,7 +192,7 @@ proxies:
 
 - **8 DSL Operations** — Fixed execution order: `$filter` → `$remove` → `$transform` → `$default` → `$prepend` → `$append` → Deep Merge → `$override`
 - **Unified Patch IR** — All inputs compiled into a unified intermediate representation with field tracing and step replay
-- **JavaScript Script Engine** — rquickjs (QuickJS-NG) sandbox, ES2023+, 5-layer static validation + 5-layer runtime hardening
+- **JavaScript Script Engine** — rquickjs (QuickJS-NG) sandbox, ES2023+; runtime hardening disables eval and every Function-constructor path; static checks look at code only, not comments or strings
 - **Plugin System** — 6 component types (patches / scripts / hooks / templates / scorers / validators), 8+1 lifecycle hooks
 - **Smart Selector** — EMA scoring (P90 latency + success rate + stability), adaptive speed testing scheduler
 - **4-Layer Scope** — Global → Profile → Scoped → Runtime, Profile-level concurrent execution
@@ -283,12 +283,13 @@ For the complete architecture design, see [Prism_Engine_Final_Architecture.md](P
 
 | Measure | Description |
 |---------|-------------|
-| Script Sandbox | 5-layer static validation + 5-layer runtime hardening |
+| Script Sandbox | QuickJS has no host I/O + runtime hardening (eval / Function constructors / Reflect / Proxy unavailable) + memory and time limits |
 | Unicode Safety | NFKC normalization + dangerous character removal + BOM awareness |
 | Path Traversal Protection | canonicalize + prefix check |
 | ReDoS Protection | DFA size limit + LRU regex cache |
 | Atomic File Writes | tmp + sync_all + rename |
-| Constant-Time Comparison | API key authentication against timing attacks |
+| HTTP API Authentication | On by default; without a key one is generated into `<prism-dir>/.prism-api-key`; constant-time comparison |
+| CORS and DNS Rebinding | No cross-origin access unless `--allowed-origins`; Host header checked on loopback binds |
 | HTTP Rate Limiting | Sliding window 60 req/60s per IP |
 
 See [SECURITY.md](SECURITY.md) for vulnerability reporting.

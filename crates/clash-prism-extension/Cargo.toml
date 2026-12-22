@@ -1,6 +1,6 @@
 [package]
 name = "clash-prism-extension"
-version = "0.1.9"
+version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -9,8 +9,8 @@ repository.workspace = true
 description = "UI Extension interface for integrating Prism Engine into Mihomo GUI clients"
 
 [dependencies]
-clash-prism-core = { version = "0.1.5" }
-clash-prism-dsl = { version = "0.1.4" }
+clash-prism-core = { workspace = true }
+clash-prism-dsl = { workspace = true }
 regex = { workspace = true }
 sha2 = { workspace = true }
 serde = { workspace = true }
