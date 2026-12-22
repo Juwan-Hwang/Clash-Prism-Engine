@@ -26,4 +26,5 @@ glob-match = { workspace = true }
 redb = { version = "1.5", optional = true }
 
 [dev-dependencies]
+serde_yaml_ng = { workspace = true }
 tempfile = { workspace = true }

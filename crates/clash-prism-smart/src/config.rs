@@ -41,7 +41,8 @@ pub struct SmartConfig {
     pub scheduler: SchedulerConfig,
 
     /// 自动代理组配置
-    #[serde(default)]
+    /// TOML 中写作 `[proxy-groups.<name>]`（与 mihomo 配置一致）；`proxy_groups` 也接受。
+    #[serde(default, alias = "proxy-groups")]
     pub proxy_groups: std::collections::BTreeMap<String, ProxyGroupSmartConfig>,
 }
 

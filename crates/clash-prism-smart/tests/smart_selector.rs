@@ -3,7 +3,8 @@
 use clash_prism_smart::config::SmartConfig;
 use clash_prism_smart::history::NodeHistory;
 use clash_prism_smart::scorer::{DecayConfig, ScoreWeights, SmartScorer};
-use clash_prism_smart::scheduler::{AdaptiveScheduler, SchedulerConfig};
+use clash_prism_smart::config::SchedulerConfig;
+use clash_prism_smart::scheduler::AdaptiveScheduler;
 
 // ══════════════════════════════════════════════════════════
 // SmartConfig::from_toml() + validate()
@@ -27,7 +28,7 @@ half_life_hours = 1.0
 base_interval_secs = 300
 adaptive = true
 
-[scheduler.adaptive]
+[scheduler.adaptive_params]
 good_quality_threshold = 0.9
 bad_quality_threshold = 0.3
 
@@ -173,6 +174,7 @@ fn test_scheduler_non_adaptive() {
         adaptive: false,
         adaptive_params: None,
         max_interval_secs: None,
+        min_interval_secs: None,
     };
     let scheduler = AdaptiveScheduler::new(config);
     assert_eq!(scheduler.next_interval(0.99), 300);
@@ -206,6 +208,7 @@ fn test_scheduler_max_interval_clamp() {
         adaptive: true,
         adaptive_params: Some(clash_prism_smart::config::AdaptiveParams::default()),
         max_interval_secs: Some(600), // 最大 10 分钟
+        min_interval_secs: None,
     };
     let scheduler = AdaptiveScheduler::new(config);
 
@@ -224,6 +227,7 @@ fn test_scheduler_min_interval_clamp() {
         adaptive: true,
         adaptive_params: Some(clash_prism_smart::config::AdaptiveParams::default()),
         max_interval_secs: None,
+        min_interval_secs: None,
     };
     let scheduler = AdaptiveScheduler::new(config);
 

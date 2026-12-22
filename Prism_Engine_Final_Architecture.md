@@ -1236,7 +1236,7 @@ half_life_hours = 1.0
 base_interval_secs = 300       # 基础测速间隔（秒）
 adaptive = true                 # 启用自适应
 
-[scheduler.adaptive]
+[scheduler.adaptive_params]
 # 网络质量 > 0.9 时：间隔 × 3
 # 网络质量 < 0.3 时：间隔 × 0.25
 good_quality_threshold = 0.9

@@ -4,7 +4,9 @@
 //! 验证脚本生成的修改配置可以被 Patch 系统正确处理
 
 use clash_prism_core::executor::PatchExecutor;
-use clash_prism_core::ir::{Patch, PatchOp, PatchSource, Scope};
+use clash_prism_core::ir::{Patch, PatchOp};
+use clash_prism_core::scope::Scope;
+use clash_prism_core::source::PatchSource;
 use clash_prism_script::{ScriptContext, ScriptRuntime};
 use serde_json::json;
 
