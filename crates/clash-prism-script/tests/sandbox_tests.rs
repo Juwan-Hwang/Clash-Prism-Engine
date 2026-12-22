@@ -149,7 +149,7 @@ fn cannot_redefine_locked_constructor() {
 
 #[test]
 fn blocks_dangerous_globals_at_runtime() {
-    for name in ["Proxy", "Reflect", "WebAssembly", "process", "Symbol"] {
+    for name in ["Proxy", "Reflect", "WebAssembly", "process"] {
         let script = format!(
             "function main(config) {{ var g = '{}'; var v = globalThis[g]; return config; }}",
             name
@@ -173,4 +173,24 @@ fn deep_recursion_fails_cleanly() {
 fn infinite_loop_is_interrupted() {
     let r = run_write("function main(config) { while (true) {} }");
     assert!(!r.success);
+}
+
+#[test]
+fn symbol_iterator_is_usable() {
+    let script = r#"
+        function main(config) {
+            var it = config.proxies[Symbol.iterator]();
+            var first = it.next().value;
+            var n = 0;
+            for (var p of config.proxies) { n++; }
+            config.first = first.name;
+            config.count = n;
+            return config;
+        }
+    "#;
+    let r = run_write(script);
+    assert!(r.success, "{:?}", r.error);
+    let cfg = r.modified_config.unwrap();
+    assert_eq!(cfg["first"], "HK 01");
+    assert_eq!(cfg["count"], 2);
 }

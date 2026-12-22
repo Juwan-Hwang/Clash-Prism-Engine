@@ -66,3 +66,13 @@ fn assignment_style_transforms() {
     let out = evaluate_transform_expr("{...p, tls: true}", &p).unwrap();
     assert_eq!(out["tls"], true);
 }
+
+#[test]
+fn index_of_comparisons() {
+    let p = node();
+    assert!(evaluate_predicate("p.name.indexOf('IPLC') !== -1", &p).unwrap());
+    assert!(evaluate_predicate("p.name.indexOf('IPLC') >= 0", &p).unwrap());
+    assert!(evaluate_predicate("p.name.indexOf('日本') === -1", &p).unwrap());
+    assert!(!evaluate_predicate("p.name.indexOf('日本') > -1", &p).unwrap());
+    assert!(evaluate_predicate("p.type == 'ss' && p.name.indexOf('香港') != -1", &p).unwrap());
+}

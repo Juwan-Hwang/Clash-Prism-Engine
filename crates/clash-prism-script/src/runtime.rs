@@ -113,6 +113,7 @@ impl std::fmt::Display for LogLevel {
 ///    `Object.getPrototypeOf(async function(){}).constructor` 都能拿回
 ///    动态执行代码的能力（拼接属性名即可绕过任何词法检查）。
 /// 3. 删除 `eval` / `Function` / `require`，并把一组危险全局名定义为
+///    （`Symbol` 不在其中：它不能执行代码，禁用会让 `obj[Symbol.iterator]` 等常见写法报错）
 ///    不可配置的访问器（读写都抛错），防止被重新引入。
 /// 4. 内置构造器的 `prototype.constructor` 改为只读、不可配置（保持原值，
 ///    否则 `Array.prototype.concat/map` 等依赖 species 的方法会出错）。
@@ -164,7 +165,7 @@ const SANDBOX_HARDENING_JS: &str = r#"
         'eval','Function','require','process','module','exports',
         '__dirname','__filename','global','Buffer',
         'child_process','fs','net','http','https','dlopen',
-        'WebAssembly','Proxy','Symbol','Reflect'
+        'WebAssembly','Proxy','Reflect'
     ];
     dangerous.forEach(function(name) {
         Object.defineProperty(globalThis, name, {

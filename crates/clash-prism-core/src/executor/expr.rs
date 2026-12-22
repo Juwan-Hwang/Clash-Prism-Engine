@@ -1162,7 +1162,33 @@ const MAX_PRED_DEPTH: u32 = 64;
 /// ```
 pub fn evaluate_predicate(expr: &str, item: &serde_json::Value) -> Result<bool, ExprError> {
     let expr = normalize_js_syntax(expr);
+    let expr = rewrite_index_of(&expr);
     evaluate_predicate_inner(&expr, item, 0)
+}
+
+/// 把 `p.x.indexOf(s) !== -1` / `!= -1` / `> -1` / `>= 0` 改写为 `p.x.includes(s)`，
+/// `=== -1` / `== -1` / `< 0` 改写为 `!p.x.includes(s)`。
+/// 需在 `normalize_js_syntax` 之后调用（此时 `===` 已变成 `==`）。
+fn rewrite_index_of(expr: &str) -> Cow<'_, str> {
+    static INDEX_OF_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r#"(p\.[\w-]+(?:\.[\w-]+)*)\.indexOf\(\s*('(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*")\s*\)\s*(!=\s*-1|>\s*-1|>=\s*0|==\s*-1|<\s*0)"#,
+        )
+        .unwrap()
+    });
+    if !expr.contains("indexOf(") {
+        return Cow::Borrowed(expr);
+    }
+    INDEX_OF_RE.replace_all(expr, |c: &regex::Captures<'_>| {
+        let op: String = c[3].chars().filter(|ch| !ch.is_whitespace()).collect();
+        let negate = matches!(op.as_str(), "==-1" | "<0");
+        format!(
+            "{}{}.includes({})",
+            if negate { "!" } else { "" },
+            &c[1],
+            &c[2]
+        )
+    })
 }
 
 /// Internal recursive implementation with depth tracking.

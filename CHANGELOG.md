@@ -32,8 +32,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - **脚本静态检查大量误拦截** — 注释和字符串里出现 `process`、`import`、`Reflect` 等单词，或使用 `re.exec()`、`class` 构造函数时，脚本会被拒绝。现在只检查去掉注释和字符串后的代码
+- **脚本中 `Symbol` 被禁用** — `obj[Symbol.iterator]` 等写法以前直接报错；`Symbol` 不能执行代码，现已放开（`Reflect` / `Proxy` 仍不可用）
 - **脚本出错时丢失错误消息** — QuickJS 的 `e.stack` 不含错误消息，结果里只剩调用栈；现在同时包含 `Name: message` 与调用栈
-- **DSL 表达式：常见 JS 写法静默失效** — `===` / `!==`、`p['field']`、`.startsWith()` / `.endsWith()`、单独字段的真值判断、赋值式 `$transform` 以前都报 Unsupported，导致 `$filter` / `$remove` 保留所有元素、`$transform` 不生效。现已支持，另外 `.contains()` 作为 `.includes()` 的别名，数组支持 `.includes()`
+- **DSL 表达式：常见 JS 写法静默失效** — `===` / `!==`、`p['field']`、`.startsWith()` / `.endsWith()`、单独字段的真值判断、赋值式 `$transform` 以前都报 Unsupported，导致 `$filter` / `$remove` 保留所有元素、`$transform` 不生效。现已支持，另外 `.contains()` 作为 `.includes()` 的别名，数组支持 `.includes()`，`indexOf(...) !== -1` 等与 -1 / 0 的比较也可用
 - **`prism-cli watch --reload-http` 从未生效** — CLI 未启用 `http-reload` feature；请求体也缺少 mihomo 要求的 `{"path": ...}`。新增 `--reload-secret` / `PRISM_CLASH_SECRET`
 - **`prism-cli serve` 带路径参数的路由不可用** — axum 0.7 使用 `:param`，代码里的 `{param}` 被当成字面路径；升级 axum 0.8 后生效
 - **release 构建下 panic 隔离失效** — `panic = "abort"` 使 `catch_unwind` 不起作用，改为 `unwind`
