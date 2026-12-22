@@ -31,19 +31,19 @@ repository = "https://github.com/Juwan-Hwang/Clash-Prism-Engine"
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "sync", "macros", "time", "io-util", "signal"] }
 
 # HTTP framework (prism-cli serve)
-axum = "0.7"
-tower-http = { version = "0.5", features = ["cors"] }
+axum = "0.8"
+tower-http = { version = "0.7", features = ["cors"] }
 
 # Serialization
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml_ng = "0.10"
-toml = "0.8"
+toml = "1"
 
 # Scripting engine
-# rquickjs 0.11 ships pre-generated bindings for all standard platforms
+# rquickjs >= 0.15 is required (RUSTSEC-2026-0709). It ships pre-generated bindings for all standard platforms
 # (Linux x86_64/aarch64, macOS, Windows). No bindgen or C build dependency.
-rquickjs = { version = "0.11", features = ["futures", "parallel"] }
+rquickjs = { version = "0.15", features = ["futures", "parallel"] }
 
 # Time handling
 chrono = { version = "0.4", features = ["serde"] }
@@ -62,16 +62,16 @@ uuid = { version = "1", features = ["v4", "serde"] }
 regex = "1"
 
 # File system watching (§4.6: watch mode)
-notify = "6.1"
+notify = "9"
 
 # CLI argument parsing
-clap = { version = "4.5", features = ["derive"] }
+clap = { version = "4.6", features = ["derive", "env"] }
 
 # Hashing (used by clash-prism-core and clash-prism-plugin)
-sha2 = "0.10"
+sha2 = "0.11"
 
 # Random number generation (used by clash-prism-script API)
-rand = "0.8"
+rand = "0.10"
 
 # Glob pattern matching (used by clash-prism-script API)
 glob-match = "0.2"
@@ -85,12 +85,11 @@ glob-match = "0.2"
 tempfile = "3"
 
 # Benchmarking
-criterion = { version = "0.5", features = ["html_reports"] }
+criterion = { version = "0.8", features = ["html_reports"] }
 
 # Ordering containers (compatible with Rust 2024 edition)
 indexmap = "2"
-hashbrown = "0.15"
-home = "0.5"
+hashbrown = "0.17"
 
 # ─── Release Profile ──────────────────────────────────────
 [profile.release]

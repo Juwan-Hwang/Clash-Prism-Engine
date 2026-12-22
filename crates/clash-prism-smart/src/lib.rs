@@ -15,9 +15,8 @@
 //! ## 依赖
 //!
 //! - `clash-prism-core` — 共享基础类型（error、ir 等）
-//! - `serde` / `serde_json` — 序列化
+//! - `serde` — 序列化
 //! - `chrono` — 时间处理（EMA 衰减计算）
-//! - `thiserror` — 错误派生
 //! - `tracing` — 结构化日志
 
 pub mod config;

@@ -762,9 +762,8 @@ impl PrismApi {
                         "random: min must be <= max",
                     ));
                 }
-                use rand::Rng;
-                let mut rng = rand::thread_rng();
-                Ok(rng.gen_range(min..=max))
+                use rand::RngExt;
+                Ok(rand::rng().random_range(min..=max))
             },
         )?;
         utils_obj.set("random", random_fn)?;

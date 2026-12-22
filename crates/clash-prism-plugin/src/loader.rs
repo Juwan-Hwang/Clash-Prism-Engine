@@ -192,8 +192,11 @@ impl PluginLoader {
                         ))
                     })?;
                     let digest = sha2::Sha256::digest(&entry_bytes);
-                    let actual_checksum = format!("{:x}", digest);
-                    if actual_checksum != *expected_checksum {
+                    let actual_checksum: String =
+                        digest.iter().map(|b| format!("{:02x}", b)).collect();
+                    // 允许 manifest 使用大写十六进制（常见于 shasum/certutil 输出）
+                    let expected = expected_checksum.trim().trim_start_matches("sha256:");
+                    if !actual_checksum.eq_ignore_ascii_case(expected) {
                         return Err(PluginLoadError::Validation(format!(
                             "插件 '{}' 入口脚本完整性校验失败: 期望 '{}', 实际 '{}'",
                             plugin_id, expected_checksum, actual_checksum

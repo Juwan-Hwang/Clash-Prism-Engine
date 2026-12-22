@@ -30,7 +30,7 @@ sha2 = { workspace = true }
 # async runtime. ureq is a pure-Rust synchronous HTTP client with no async
 # dependency, making it safe to call from any context without risking
 # tokio thread starvation.
-ureq = { version = "2", optional = true }
+ureq = { version = "3", optional = true }
 notify = { workspace = true, optional = true }
 ctrlc = { version = "3", optional = true }
 

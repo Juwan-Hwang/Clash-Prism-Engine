@@ -12,7 +12,8 @@
 
 use clash_prism_core::executor::{evaluate_predicate, evaluate_transform_expr};
 use clash_prism_dsl::DslParser;
-use criterion::{BenchmarkId, Criterion, black_box, criterion_group, criterion_main};
+use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
+use std::hint::black_box;
 
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 // Benchmark Data
