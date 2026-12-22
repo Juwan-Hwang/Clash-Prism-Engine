@@ -3,6 +3,7 @@ name = "prism-cli"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+publish = false
 description = "Prism Engine CLI — 配置变换引擎命令行工具"
 
 [[bin]]

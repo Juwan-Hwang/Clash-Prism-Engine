@@ -3,6 +3,7 @@ name = "clash-prism-ext"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+publish = false
 description = "CLI scaffolding tool for Prism Engine UI Extension integration"
 license.workspace = true
 authors.workspace = true
