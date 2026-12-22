@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.3.0] - 未发布
+## [0.3.0] - 2026-12-22
 
 版本说明：GitHub 上已有一个 v0.2.0 tag（2026-04，对应旧代码，当时各 crate 仍为 0.1.x），为避免冲突，本次所有 crate 统一跳到 0.3.0，此后 git tag 与 crates.io 版本一一对应。
 
