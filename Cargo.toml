@@ -19,7 +19,7 @@ members = [
 exclude = ["fuzz", "benches"]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.91"
 license = "Apache-2.0"
@@ -28,11 +28,11 @@ repository = "https://github.com/Juwan-Hwang/Clash-Prism-Engine"
 
 [workspace.dependencies]
 # Internal crates (all released together under the workspace version)
-clash-prism-core = { path = "crates/clash-prism-core", version = "0.2.0" }
-clash-prism-dsl = { path = "crates/clash-prism-dsl", version = "0.2.0" }
-clash-prism-script = { path = "crates/clash-prism-script", version = "0.2.0" }
-clash-prism-plugin = { path = "crates/clash-prism-plugin", version = "0.2.0" }
-clash-prism-extension = { path = "crates/clash-prism-extension", version = "0.2.0" }
+clash-prism-core = { path = "crates/clash-prism-core", version = "0.3.0" }
+clash-prism-dsl = { path = "crates/clash-prism-dsl", version = "0.3.0" }
+clash-prism-script = { path = "crates/clash-prism-script", version = "0.3.0" }
+clash-prism-plugin = { path = "crates/clash-prism-plugin", version = "0.3.0" }
+clash-prism-extension = { path = "crates/clash-prism-extension", version = "0.3.0" }
 
 # Async runtime (minimal features: only what rquickjs actually needs)
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "sync", "macros", "time", "io-util", "signal"] }
