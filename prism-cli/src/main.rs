@@ -45,8 +45,9 @@ enum Command {
         /// Prism 工作目录（存放 .prism.yaml 文件）
         #[arg(long, default_value = "./prism")]
         prism_dir: PathBuf,
-        /// 跳过已禁用的 patch
-        #[arg(long, default_value_t = true)]
+        /// 跳过已禁用的文件（`*.prism.yaml.disabled`，由分组开关产生）。`--skip-disabled false` 时也编译它们。
+        /// `__when__.enabled: false` 的文件始终跳过
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
         skip_disabled: bool,
         /// 编译后验证配置
         #[arg(long, default_value_t = false)]
@@ -118,8 +119,11 @@ enum Command {
     Run {
         /// 脚本文件路径
         script: PathBuf,
-        /// 配置文件路径（可选）
+        /// 配置文件路径（YAML 或 JSON，可选；不给时对空配置执行）
         config: Option<PathBuf>,
+        /// 把脚本产生的修改应用到配置后写入此文件（YAML）
+        #[arg(long)]
+        out: Option<PathBuf>,
     },
 
     /// 插件管理
@@ -158,15 +162,27 @@ enum Command {
 
 #[derive(clap::Subcommand, Debug)]
 enum PluginAction {
-    /// 加载插件目录
-    Load { dir: PathBuf },
-    /// 列出已加载的插件
-    List,
-    /// 执行插件
-    Execute {
-        id: String,
-        #[arg(default_value = ".")]
+    /// 校验插件目录中的 manifest.json（不执行）
+    #[command(alias = "load")]
+    Check { dir: PathBuf },
+    /// 列出目录下的插件（每个子目录一个插件，含 manifest.json）
+    List {
+        #[arg(default_value = "./plugins")]
         dir: PathBuf,
+    },
+    /// 对一份配置执行插件，输出它产生的修改
+    Execute {
+        /// 插件 ID
+        id: String,
+        /// 插件搜索目录
+        #[arg(default_value = "./plugins")]
+        dir: PathBuf,
+        /// 输入配置（YAML 或 JSON）；不给时对空配置执行
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// 把修改应用到配置后写入此文件（YAML）
+        #[arg(long)]
+        out: Option<PathBuf>,
     },
 }
 
@@ -221,10 +237,27 @@ impl clash_prism_extension::PrismHost for CliHost {
         Ok(dir.clone())
     }
 
+    /// `apply --validate`: run the built-in static validator (dangling proxy /
+    /// group references, duplicate names, missing fields) on the compiled
+    /// config. Errors block the write; warnings are only printed.
+    fn validate_config(&self, config: &str) -> Result<bool, String> {
+        let value: serde_json::Value =
+            serde_yaml_ng::from_str(config).map_err(|e| format!("解析编译结果失败: {}", e))?;
+        let result = clash_prism_core::validator::Validator::validate(&value);
+        for w in &result.warnings {
+            eprintln!("  [warn] {}", w);
+        }
+        for e in &result.errors {
+            eprintln!("  [error] {}", e);
+        }
+        Ok(result.is_valid)
+    }
+
+    // 事件写到 stderr，stdout 只留给命令的输出（--output json / ndjson 可直接被解析）。
     fn notify(&self, event: clash_prism_extension::PrismEvent) {
         match &event {
             clash_prism_extension::PrismEvent::PatchApplied { patch_id, stats } => {
-                println!(
+                eprintln!(
                     "  [ok] Patch [{}] applied: +{} -{} ~{} ({}μs)",
                     patch_id, stats.added, stats.removed, stats.modified, stats.duration_us
                 );
@@ -234,7 +267,7 @@ impl clash_prism_extension::PrismHost for CliHost {
             }
             clash_prism_extension::PrismEvent::ConfigReloaded { success, message } => {
                 if *success {
-                    println!("  [ok] Config reloaded: {}", message);
+                    eprintln!("  [ok] Config reloaded: {}", message);
                 } else {
                     eprintln!("  [failed] Config reload failed: {}", message);
                 }
@@ -244,67 +277,23 @@ impl clash_prism_extension::PrismHost for CliHost {
                 removed,
                 modified,
             } => {
-                println!("  Rules changed: +{} -{} ~{}", added, removed, modified);
+                eprintln!("  Rules changed: +{} -{} ~{}", added, removed, modified);
             }
             clash_prism_extension::PrismEvent::WatcherEvent { file, change_type } => {
-                println!("  File changed [{}]: {}", change_type, file);
+                eprintln!("  File changed [{}]: {}", change_type, file);
             }
             clash_prism_extension::PrismEvent::WatcherStatus {
                 running,
                 watching_count,
             } => {
                 if *running {
-                    println!("  ◉ Watcher started ({} dir)", watching_count);
+                    eprintln!("  ◉ Watcher started ({} dir)", watching_count);
                 } else {
-                    println!("  ◉ Watcher stopped");
+                    eprintln!("  ◉ Watcher stopped");
                 }
             }
         }
     }
-}
-
-// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-// 全局已加载插件注册表
-// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-
-/// 全局插件注册表，记录已加载的插件信息
-static LOADED_PLUGINS: std::sync::LazyLock<std::sync::Mutex<Vec<PluginEntry>>> =
-    std::sync::LazyLock::new(|| std::sync::Mutex::new(Vec::new()));
-
-/// 已加载插件条目
-struct PluginEntry {
-    id: String,
-    name: String,
-    version: String,
-    path: String,
-}
-
-fn register_plugin(id: String, name: String, version: String, path: String) {
-    let mut plugins = LOADED_PLUGINS.lock().unwrap_or_else(|e| e.into_inner());
-    // 避免重复注册
-    if !plugins.iter().any(|p| p.id == id) {
-        plugins.push(PluginEntry {
-            id,
-            name,
-            version,
-            path,
-        });
-    }
-}
-
-fn list_plugins() -> Vec<(String, String, String, String)> {
-    let plugins = LOADED_PLUGINS.lock().unwrap_or_else(|e| e.into_inner());
-    plugins
-        .iter()
-        .map(|p| {
-            (
-                p.id.clone(),
-                p.name.clone(),
-                p.version.clone(),
-                p.path.clone(),
-            )
-        })
-        .collect()
 }
 
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -383,30 +372,57 @@ fn cmd_apply(
 }
 
 fn cmd_status(prism_dir: PathBuf) -> Result<(), String> {
-    // 注意：config_path 此处仅用于构造 CliHost 结构体，status() 方法不读取配置文件
-    let host = CliHost {
-        config_path: PathBuf::from("./config.yaml"),
-        prism_dir,
-    };
-    let ext = clash_prism_extension::PrismExtension::new(host);
-    let status = ext.status();
-
     println!("Prism Engine Status\n");
-    println!("  监听中: {}", if status.watching { "是" } else { "否" });
+    println!("  工作目录: {}", prism_dir.display());
+    if !prism_dir.is_dir() {
+        println!("  (目录不存在)");
+        return Ok(());
+    }
+
+    let mut files = Vec::new();
+    let mut stack = vec![prism_dir.clone()];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+            let p = e.path();
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') {
+                continue;
+            }
+            if p.is_dir() {
+                stack.push(p);
+            } else if name.ends_with(".prism.yaml") || name.ends_with(".prism.yml") {
+                files.push(p);
+            }
+        }
+    }
+    files.sort();
+    println!("  Patch 文件: {} 个", files.len());
+    for f in &files {
+        let shown = f.strip_prefix(&prism_dir).unwrap_or(f);
+        match std::fs::read_to_string(f)
+            .map_err(|e| e.to_string())
+            .and_then(|c| {
+                clash_prism_dsl::DslParser::parse_str(&c, Some(f.clone()))
+                    .map_err(|e| e.to_string())
+            }) {
+            Ok(patches) => println!("    - {} ({} 个 Patch)", shown.display(), patches.len()),
+            Err(e) => println!("    - {} [解析失败] {}", shown.display(), e),
+        }
+    }
+
+    match pid_lock::holder(&prism_dir) {
+        Some(pid) => println!("  serve: 运行中 (PID {})", pid),
+        None => println!("  serve: 未运行"),
+    }
+    let key = prism_dir.join(".prism-api-key");
     println!(
-        "  上次编译: {}",
-        status.last_compile_time.as_deref().unwrap_or("从未")
-    );
-    println!(
-        "  编译成功: {}",
-        if status.last_compile_success {
-            "是"
+        "  API 密钥文件: {}",
+        if key.is_file() {
+            key.display().to_string()
         } else {
-            "否"
+            "无".to_string()
         }
     );
-    println!("  Patch 文件数: {}", status.patch_count);
-
     Ok(())
 }
 
@@ -476,88 +492,142 @@ fn cmd_check(file: PathBuf) -> Result<(), String> {
     }
 }
 
-fn cmd_run(script: PathBuf, config_file: Option<PathBuf>) -> Result<(), String> {
-    println!("▶️  执行脚本: {}\n", script.display());
+/// 读取 YAML 或 JSON 配置；不给路径时返回空对象。
+fn read_config_file(path: Option<&PathBuf>) -> Result<serde_json::Value, String> {
+    let Some(p) = path else {
+        return Ok(serde_json::json!({}));
+    };
+    let s =
+        std::fs::read_to_string(p).map_err(|e| format!("读取配置失败 [{}]: {}", p.display(), e))?;
+    if p.extension().is_some_and(|e| e == "json") {
+        serde_json::from_str(&s).map_err(|e| format!("JSON 解析失败: {}", e))
+    } else {
+        serde_yaml_ng::from_str(&s).map_err(|e| format!("YAML 解析失败: {}", e))
+    }
+}
+
+/// 打印脚本/插件的执行结果；成功且给了 `out` 时把产生的 Patch 应用到配置并写出。
+fn report_script_result(
+    result: &clash_prism_script::ScriptResult,
+    config: serde_json::Value,
+    out: Option<PathBuf>,
+) -> Result<(), String> {
+    println!("  状态: {}", if result.success { "成功" } else { "失败" });
+    println!("  耗时: {}μs", result.duration_us);
+    for log in &result.logs {
+        println!("  [{}] {}", log.level, log.message);
+    }
+    if let Some(e) = &result.error {
+        return Err(format!("执行失败: {}", e));
+    }
+    println!("  产生修改: {} 个 Patch", result.patches.len());
+    let output = clash_prism_core::executor::PatchExecutor::new()
+        .execute_owned(config, &result.patches)
+        .map_err(|e| format!("应用修改失败: {}", e))?;
+    match out {
+        Some(path) => {
+            let yaml =
+                serde_yaml_ng::to_string(&output).map_err(|e| format!("序列化失败: {}", e))?;
+            std::fs::write(&path, yaml)
+                .map_err(|e| format!("写入失败 [{}]: {}", path.display(), e))?;
+            println!("  已写入: {}", path.display());
+        }
+        None => {
+            for p in &result.patches {
+                println!("  - {:?} {}", p.op, p.path);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn cmd_run(
+    script: PathBuf,
+    config_file: Option<PathBuf>,
+    out: Option<PathBuf>,
+) -> Result<(), String> {
+    println!("执行脚本: {}\n", script.display());
 
     let script_content =
         std::fs::read_to_string(&script).map_err(|e| format!("读取脚本失败: {}", e))?;
-
-    let config = match config_file {
-        Some(p) => {
-            let s = std::fs::read_to_string(&p).map_err(|e| format!("读取配置失败: {}", e))?;
-            if p.extension().is_some_and(|e| e == "json") {
-                serde_json::from_str(&s).map_err(|e| format!("JSON 解析失败: {}", e))?
-            } else {
-                serde_yaml_ng::from_str(&s).map_err(|e| format!("YAML 解析失败: {}", e))?
-            }
-        }
-        None => serde_json::json!({}),
-    };
+    let config = read_config_file(config_file.as_ref())?;
 
     let rt = clash_prism_script::ScriptRuntime::new();
     rt.validate(&script_content)?;
     let result = rt.execute(&script_content, script.to_string_lossy().as_ref(), &config);
+    report_script_result(&result, config, out)
+}
 
-    println!("  状态: {}", if result.success { "成功" } else { "失败" });
-    println!("  耗时: {}μs", result.duration_us);
-    if let Some(e) = &result.error {
-        println!("  错误: {}", e);
-    }
-    for log in &result.logs {
-        println!("  [{}] {}", log.level, log.message);
-    }
-
-    println!("\nPowered by Prism Engine");
-
-    Ok(())
+fn read_manifest(dir: &std::path::Path) -> Result<clash_prism_plugin::PluginManifest, String> {
+    let manifest_path = dir.join("manifest.json");
+    let content = std::fs::read_to_string(&manifest_path)
+        .map_err(|e| format!("读取 {} 失败: {}", manifest_path.display(), e))?;
+    clash_prism_plugin::PluginManifest::from_json(&content).map_err(|e| format!("解析失败: {}", e))
 }
 
 fn cmd_plugin(action: PluginAction) -> Result<(), String> {
     match action {
-        PluginAction::Load { dir } => {
-            let manifest_path = dir.join("manifest.json");
-            let content = std::fs::read_to_string(&manifest_path)
-                .map_err(|e| format!("读取 manifest.json 失败: {}", e))?;
-            let manifest = clash_prism_plugin::PluginManifest::from_json(&content)
-                .map_err(|e| format!("解析失败: {}", e))?;
+        PluginAction::Check { dir } => {
+            let manifest = read_manifest(&dir)?;
             if let Err(errs) = manifest.validate() {
                 return Err(format!("验证失败:\n  - {}", errs.join("\n  - ")));
             }
-            register_plugin(
-                manifest.id.clone(),
-                manifest.name.clone(),
-                manifest.version.clone(),
-                dir.display().to_string(),
-            );
             println!(
-                "插件: {} v{} ({})",
+                "插件有效: {} v{} ({})",
                 manifest.name, manifest.version, manifest.id
             );
             Ok(())
         }
-        PluginAction::List => {
-            let plugins = list_plugins();
-            if plugins.is_empty() {
-                println!("已加载插件: (空)");
-            } else {
-                println!("已加载插件 ({} 个):", plugins.len());
-                for (id, name, version, path) in &plugins {
-                    println!("  - {} v{} [{}] ({})", name, version, id, path);
+        PluginAction::List { dir } => {
+            let entries = std::fs::read_dir(&dir)
+                .map_err(|e| format!("读取目录失败 [{}]: {}", dir.display(), e))?;
+            let mut dirs: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.join("manifest.json").is_file())
+                .collect();
+            dirs.sort();
+            if dirs.is_empty() {
+                println!("{} 下没有插件", dir.display());
+                return Ok(());
+            }
+            println!("{} 下的插件 ({} 个):", dir.display(), dirs.len());
+            for d in &dirs {
+                match read_manifest(d) {
+                    Ok(m) => {
+                        let state = match m.validate() {
+                            Ok(()) => "有效".to_string(),
+                            Err(errs) => format!("无效: {}", errs.join("; ")),
+                        };
+                        println!(
+                            "  - {} v{} [{}] {} ({})",
+                            m.name,
+                            m.version,
+                            m.id,
+                            state,
+                            d.display()
+                        );
+                    }
+                    Err(e) => println!("  - {} 无效: {}", d.display(), e),
                 }
             }
             Ok(())
         }
-        PluginAction::Execute { id, dir } => {
+        PluginAction::Execute {
+            id,
+            dir,
+            config,
+            out,
+        } => {
+            let config = read_config_file(config.as_ref())?;
             let mut loader = clash_prism_plugin::PluginLoader::new();
             loader.add_search_path(&dir);
-            let _ = loader.load(&id).map_err(|e| e.to_string())?;
-            let config = serde_json::json!({"proxy":{"groups":[]},"rules":[]});
+            loader.load(&id).map_err(|e| e.to_string())?;
+            println!("执行插件: {}\n", id);
             let result = loader
                 .execute_plugin(&id, &config)
                 .map_err(|e| e.to_string())?;
-            println!("  状态: {}", if result.success { "成功" } else { "失败" });
-            println!("  耗时: {}μs", result.duration_us);
-            Ok(())
+            report_script_result(&result, config, out)
         }
     }
 }
@@ -656,10 +726,15 @@ fn constant_time_eq(a: &str, b: &str) -> bool {
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 fn init_logging() {
+    use std::io::IsTerminal;
+    // 日志写 stderr（stdout 留给命令输出），非终端时不输出 ANSI 颜色码
     tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_ansi(std::io::stderr().is_terminal())
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "clash_prism_cli=info,clash_prism_core=info".into()),
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+                "prism_cli=info,clash_prism_core=info,clash_prism_extension=info".into()
+            }),
         )
         .init();
 }
@@ -715,7 +790,11 @@ async fn main() -> ExitCode {
         }
         Command::Parse { file } => cmd_parse(file),
         Command::Check { file } => cmd_check(file),
-        Command::Run { script, config } => cmd_run(script, config),
+        Command::Run {
+            script,
+            config,
+            out,
+        } => cmd_run(script, config, out),
         Command::Plugin { action } => cmd_plugin(action),
         Command::Watch {
             dir,

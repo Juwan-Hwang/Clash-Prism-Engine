@@ -152,6 +152,12 @@ impl Drop for PidLock {
 // 内部辅助函数
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
+/// 当前持有工作区锁的存活进程 PID（没有锁或持有者已退出时为 `None`）。
+pub fn holder(lock_dir: &Path) -> Option<u32> {
+    let pid = read_pid_from_file(&lock_file_path(lock_dir)).ok()?;
+    is_process_alive(pid).then_some(pid)
+}
+
 /// 获取锁文件路径
 fn lock_file_path(lock_dir: &Path) -> PathBuf {
     lock_dir.join("prism.lock")

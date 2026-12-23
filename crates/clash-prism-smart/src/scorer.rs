@@ -249,6 +249,36 @@ impl SmartScorer {
             .collect()
     }
 
+    /// 带容差的选择：与 mihomo `url-test` 的 `tolerance` 语义一致。
+    ///
+    /// 先按评分选出最佳节点；如果 `current` 仍在列表中且可用（成功率 > 0），
+    /// 并且最佳节点的 P90 延迟没有比它低至少 `tolerance_ms`，就保留 `current`，
+    /// 避免在相近节点之间来回切换。
+    pub fn select_with_tolerance<'a>(
+        &self,
+        nodes: &'a [NodeHistory],
+        current: Option<&str>,
+        tolerance_ms: u64,
+    ) -> Option<&'a NodeHistory> {
+        let best = self.select_best(nodes)?;
+        let Some(cur_name) = current else {
+            return Some(best);
+        };
+        let Some(cur) = nodes.iter().find(|n| n.name == cur_name) else {
+            return Some(best);
+        };
+        if cur.name == best.name || cur.success_rate <= 0.0 {
+            return Some(best);
+        }
+        #[allow(clippy::cast_precision_loss)]
+        let tol = tolerance_ms as f64;
+        if best.p90_latency + tol <= cur.p90_latency {
+            Some(best)
+        } else {
+            Some(cur)
+        }
+    }
+
     /// 选择最佳节点（排名第一的）
     ///
     /// 确保同一批次中所有节点的评分使用相同的时间基准，避免因时间差异导致排序不一致。
@@ -610,5 +640,41 @@ mod tests {
         let node = make_test_node("test", 50.0, 1.0, 0.0);
         let score = scorer.score(&node);
         assert!(score.is_finite(), "负权重评分应返回有限值，got {}", score);
+    }
+}
+
+#[cfg(test)]
+mod tolerance_tests {
+    use super::*;
+
+    fn node(name: &str, p90: f64) -> NodeHistory {
+        let mut n = NodeHistory::new(name);
+        n.add_record(p90, true);
+        n
+    }
+
+    #[test]
+    fn keeps_current_within_tolerance_and_switches_beyond_it() {
+        let s = SmartScorer::new();
+        let nodes = vec![node("a", 100.0), node("b", 120.0)];
+        // b is current; a is only 20ms faster -> keep b with tolerance 50
+        assert_eq!(
+            s.select_with_tolerance(&nodes, Some("b"), 50).unwrap().name,
+            "b"
+        );
+        // tolerance 10 -> switch to a
+        assert_eq!(
+            s.select_with_tolerance(&nodes, Some("b"), 10).unwrap().name,
+            "a"
+        );
+        // no current -> best
+        assert_eq!(s.select_with_tolerance(&nodes, None, 50).unwrap().name, "a");
+        // unknown current -> best
+        assert_eq!(
+            s.select_with_tolerance(&nodes, Some("zz"), 50)
+                .unwrap()
+                .name,
+            "a"
+        );
     }
 }

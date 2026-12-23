@@ -177,9 +177,9 @@ impl<H: PrismHost + 'static> PrismExtension<H> {
                 Ok(false) => {
                     self.host.notify(PrismEvent::PatchFailed {
                         patch_id: "validation".to_string(),
-                        error: "配置验证失败 (mihomo -t)".to_string(),
+                        error: "配置验证未通过".to_string(),
                     });
-                    return Err("配置验证失败 (mihomo -t)".to_string());
+                    return Err("配置验证未通过".to_string());
                 }
                 Ok(true) => {}
                 Err(e) => {
@@ -620,16 +620,24 @@ impl<H: PrismHost + 'static> PrismExtension<H> {
                 tracing::info!(dir = %workspace.display(), debounce_ms, "文件监听已启动");
 
                 let debounce = std::time::Duration::from_millis(debounce_ms);
-                let mut last_event = std::time::Instant::now()
-                    .checked_sub(debounce)
-                    .unwrap_or_else(std::time::Instant::now);
+                let mut last_event = std::time::Instant::now();
+                // 只有收到文件事件后才重新编译一次；空闲时不做任何事。
+                let mut pending = false;
 
                 loop {
                     match rx.recv_timeout(debounce) {
-                        Ok(Ok(_)) => {
-                            last_event = std::time::Instant::now();
-                            while rx.recv_timeout(debounce).is_ok() {
+                        Ok(Ok(event)) => {
+                            if is_relevant_event(&event, &workspace) {
+                                pending = true;
                                 last_event = std::time::Instant::now();
+                            }
+                            while let Ok(next) = rx.recv_timeout(debounce) {
+                                if let Ok(ev) = next
+                                    && is_relevant_event(&ev, &workspace)
+                                {
+                                    pending = true;
+                                    last_event = std::time::Instant::now();
+                                }
                             }
                         }
                         Ok(Err(e)) => {
@@ -637,7 +645,8 @@ impl<H: PrismHost + 'static> PrismExtension<H> {
                             continue;
                         }
                         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                            if last_event.elapsed() >= debounce {
+                            if pending && last_event.elapsed() >= debounce {
+                                pending = false;
                                 // 使用共享的 watcher_result 创建实例，确保状态同步
                                 let ext = PrismExtension::new_with_shared(
                                     host.clone(),
@@ -924,7 +933,7 @@ impl<H: PrismHost + 'static> PrismExtension<H> {
                 crate::variables::substitute_in_value(&mut patch.value, &resolved_vars)
             {
                 for uv in undefined {
-                    let msg = format!("未定义变量 `{{{}}}` in patch [{}]", uv.name, patch.id);
+                    let msg = format!("未定义变量 `{{{{{}}}}}` in patch [{}]", uv.name, patch.id);
                     tracing::warn!(target = "clash_prism_extension", "{}", msg);
                     var_warnings.push(msg);
                 }
@@ -935,7 +944,7 @@ impl<H: PrismHost + 'static> PrismExtension<H> {
                 {
                     for uv in undefined {
                         let msg = format!(
-                            "未定义变量 `{{{}}}` in patch [{}] sub_op",
+                            "未定义变量 `{{{{{}}}}}` in patch [{}] sub_op",
                             uv.name, patch.id
                         );
                         tracing::warn!(target = "clash_prism_extension", "{}", msg);
@@ -987,10 +996,11 @@ impl<H: PrismHost + 'static> PrismExtension<H> {
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_default();
 
-            if !file_name.ends_with(".prism.yaml") && !file_name.ends_with(".prism.yml") {
-                continue;
-            }
-            if skip_disabled && file_name.ends_with(".disabled") {
+            let active = file_name.ends_with(".prism.yaml") || file_name.ends_with(".prism.yml");
+            // toggle_group 通过追加 `.disabled` 后缀禁用文件；skip_disabled = false 时也编译它们。
+            let disabled = file_name.ends_with(".prism.yaml.disabled")
+                || file_name.ends_with(".prism.yml.disabled");
+            if !(active || (disabled && !skip_disabled)) {
                 continue;
             }
 
@@ -1111,4 +1121,24 @@ pub struct IsPrismRule {
     /// 仅当 `is_prism == false` 时此字段有意义。
     #[serde(default)]
     pub user_custom: bool,
+}
+
+/// 只有 `.prism.yaml` / `.prism.yml` 的创建、修改、删除才触发重新编译；
+/// 隐藏文件（编辑器临时文件、`.prism-api-key` 等）与访问事件被忽略。
+#[cfg(feature = "watcher")]
+fn is_relevant_event(event: &notify::Event, _workspace: &std::path::Path) -> bool {
+    use notify::EventKind;
+    if !matches!(
+        event.kind,
+        EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_)
+    ) {
+        return false;
+    }
+    event.paths.iter().any(|p| {
+        let name = p
+            .file_name()
+            .map(|n| n.to_string_lossy())
+            .unwrap_or_default();
+        !name.starts_with('.') && (name.ends_with(".prism.yaml") || name.ends_with(".prism.yml"))
+    })
 }

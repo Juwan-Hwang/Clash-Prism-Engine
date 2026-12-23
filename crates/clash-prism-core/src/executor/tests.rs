@@ -1205,3 +1205,26 @@ fn test_remove_partial_match() {
     let removed = &trace.affected_items[0];
     assert_eq!(removed.before.as_deref(), Some("remove-b"));
 }
+
+/// 架构文档示例：`$transform: "({...p, name: ...})"` 带括号的写法；`/re/.test(p.name)` 与 `/re/i`。
+#[test]
+fn test_transform_parenthesized_and_regex_literal_test() {
+    use crate::executor::expr::{evaluate_predicate, evaluate_transform_expr};
+    let item = serde_json::json!({"name": "Trial HK 01", "type": "ss"});
+    let t = evaluate_transform_expr("({...p, name: '[HK] ' + p.name})", &item).unwrap();
+    assert_eq!(t["name"], "[HK] Trial HK 01");
+    assert!(evaluate_predicate("/Trial/.test(p.name)", &item).unwrap());
+    assert!(evaluate_predicate("/trial/i.test(p.name) && p.type === 'ss'", &item).unwrap());
+    assert!(!evaluate_predicate("/^US/.test(p.name)", &item).unwrap());
+}
+
+/// 缺失字段按 undefined 处理：`p.tls === true` 过滤掉没有 tls 字段的节点。
+#[test]
+fn test_missing_field_compares_as_undefined() {
+    use crate::executor::expr::evaluate_predicate;
+    let with = serde_json::json!({"name": "a", "tls": true});
+    let without = serde_json::json!({"name": "b"});
+    assert!(evaluate_predicate("p.tls === true", &with).unwrap());
+    assert!(!evaluate_predicate("p.tls === true", &without).unwrap());
+    assert!(evaluate_predicate("p.tls != true", &without).unwrap());
+}

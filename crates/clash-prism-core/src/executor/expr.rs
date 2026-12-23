@@ -70,6 +70,28 @@ static INCLUDES_RE: LazyLock<Regex> = LazyLock::new(|| {
 /// 这些写法在文档和用户脚本里很常见，以前会被当作不支持的表达式，
 /// 在 `$filter` / `$remove` 中静默失效。
 fn normalize_js_syntax(expr: &str) -> Cow<'_, str> {
+    if expr.contains(".test(") {
+        let rewritten = rewrite_regex_test(expr);
+        if rewritten != expr {
+            return Cow::Owned(normalize_js_syntax_inner(&rewritten).into_owned());
+        }
+    }
+    normalize_js_syntax_inner(expr)
+}
+
+/// `/pattern/flags.test(p.field)` → `p.field.match(/pattern/flags)`
+fn rewrite_regex_test(expr: &str) -> String {
+    static RE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(
+            r#"(^|[^\w.)\]])/((?:\\.|[^/\\\n])+)/([a-z]*)\.test\(\s*(p(?:\.[A-Za-z_][\w-]*)+)\s*\)"#,
+        )
+        .expect("static regex")
+    });
+    RE.replace_all(expr, "${1}${4}.match(/${2}/${3})")
+        .into_owned()
+}
+
+fn normalize_js_syntax_inner(expr: &str) -> Cow<'_, str> {
     if !expr.contains("==") && !expr.contains("p[") {
         return Cow::Borrowed(expr);
     }
@@ -1353,12 +1375,12 @@ fn resolve_value_expr(expr: &str, item: &serde_json::Value) -> Result<ExprValue,
         expr
     };
 
-    // 获取字段值
-    let value = item
-        .get(field_name)
-        .ok_or_else(|| ExprError::FieldNotFound(field_name.to_string()))?;
-
-    json_to_expr(value)
+    // 获取字段值：缺失的字段按 JS 的 undefined 处理（等同 null），
+    // 这样 `p.tls === true` 对没有 tls 字段的节点为 false，而不是报错后保留该节点。
+    match item.get(field_name) {
+        Some(value) => json_to_expr(value),
+        None => Ok(ExprValue::Null),
+    }
 }
 
 /// Convert a JSON value to an [`ExprValue`] for comparison.
@@ -1593,7 +1615,18 @@ fn eval_method_call(expr: &str, item: &serde_json::Value) -> Result<Option<bool>
         if let Some(after_slash) = args_start.strip_prefix('/') {
             // 找到下一个 /（支持正则标志如 /i 等）
             if let Some(end_pos) = after_slash.find('/') {
-                let pattern = &after_slash[..end_pos];
+                // /pattern/i：忽略大小写
+                let flags: String = after_slash[end_pos + 1..]
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphabetic())
+                    .collect();
+                let with_flags;
+                let pattern = if flags.contains('i') {
+                    with_flags = format!("(?i){}", &after_slash[..end_pos]);
+                    with_flags.as_str()
+                } else {
+                    &after_slash[..end_pos]
+                };
 
                 let field_val = get_nested_field(item, field_path)?;
                 // 使用缓存正则，同一 pattern 只编译一次
@@ -1652,7 +1685,11 @@ pub fn evaluate_transform_expr(
 ) -> Result<serde_json::Value, ExprError> {
     let normalized = normalize_js_syntax(expr.trim());
     let assignment_form = assignments_to_object(&normalized)?;
-    let expr = assignment_form.as_deref().unwrap_or(&normalized).trim();
+    let mut expr = assignment_form.as_deref().unwrap_or(&normalized).trim();
+    // JS 箭头函数返回对象时的常见写法 `({...p, name: ...})`：去掉包裹的括号
+    while expr.starts_with("({") && expr.ends_with("})") {
+        expr = expr[1..expr.len() - 1].trim();
+    }
 
     // 必须以 { 开头和 } 结尾
     if !(expr.starts_with('{') && expr.ends_with('}')) {

@@ -482,7 +482,16 @@ impl TargetCompiler {
             std::fs::canonicalize(config_path).unwrap_or_else(|_| config_path.to_path_buf());
         let body = serde_json::json!({ "path": abs_path.to_string_lossy() }).to_string();
 
-        let mut req = ureq::put(&reload_url).header("Content-Type", "application/json");
+        // 不走 HTTP_PROXY / HTTPS_PROXY / ALL_PROXY：目标是本机内核的 external-controller，
+        // 而代理软件的用户常常设置了这些环境变量，经代理转发会失败（或把 secret 发给代理）。
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .proxy(None)
+            .timeout_global(Some(std::time::Duration::from_secs(10)))
+            .build()
+            .into();
+        let mut req = agent
+            .put(&reload_url)
+            .header("Content-Type", "application/json");
         if let Some(secret) = secret.filter(|s| !s.is_empty()) {
             req = req.header("Authorization", format!("Bearer {}", secret));
         }

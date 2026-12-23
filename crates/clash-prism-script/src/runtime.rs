@@ -401,16 +401,22 @@ fn build_wrapper_script(max_depth: u32, user_body: &str) -> String {
     var __origCall = globalThis.__prism_origCall;
     var __origApply = globalThis.__prism_origApply;
     if (typeof __FnProto !== 'undefined' && typeof __origCall === 'function' && typeof __origApply === 'function') {
+        // 用 bind 固定原始 apply，调用时不再经过 Function.prototype 上被替换的 call/apply，
+        // 否则 hook 的 call 与 apply 会互相调用，任何 f.call()/f.apply() 都会栈溢出。
+        var __invoke = __origCall.bind(__origApply);
         __FnProto.call = function() {
             __currentDepth++;
             if (__currentDepth > __maxDepth) throw new Error('Maximum recursion depth exceeded (' + __maxDepth + ')');
-            try { return __origCall.apply(this, arguments); }
+            var __thisArg = arguments[0];
+            var __rest = [];
+            for (var __i = 1; __i < arguments.length; __i++) __rest.push(arguments[__i]);
+            try { return __invoke(this, __thisArg, __rest); }
             finally { __currentDepth--; }
         };
         __FnProto.apply = function(thisArg, args) {
             __currentDepth++;
             if (__currentDepth > __maxDepth) throw new Error('Maximum recursion depth exceeded (' + __maxDepth + ')');
-            try { return __origApply.call(this, thisArg, args); }
+            try { return __invoke(this, thisArg, args); }
             finally { __currentDepth--; }
         };
     }
@@ -642,7 +648,7 @@ impl ScriptRuntime {
     fn register_api(
         &self,
         ctx: &rquickjs::Ctx<'_>,
-        config: &serde_json::Value,
+        shared_config: &Arc<Mutex<serde_json::Value>>,
         collector: &Arc<PatchCollector>,
         logs: &Arc<Mutex<Vec<LogEntry>>>,
         script_name: &str,
@@ -650,7 +656,7 @@ impl ScriptRuntime {
         crate::api::PrismApi::register(
             ctx,
             crate::api::RegisterConfig {
-                config: Arc::new(Mutex::new(config.clone())),
+                config: Arc::clone(shared_config),
                 script_ctx: self.context.clone(),
                 kv_store: Arc::clone(&self.kv_store),
                 patch_collector: Arc::clone(collector),
@@ -720,11 +726,13 @@ impl ScriptRuntime {
 
         let script_logs: Arc<Mutex<Vec<LogEntry>>> = Arc::new(Mutex::new(Vec::with_capacity(64)));
         let logs_for_api = Arc::clone(&script_logs);
+        // utils.* / config.set 修改的共享配置
+        let shared_config = Arc::new(Mutex::new(config.clone()));
 
         // 在上下文中执行脚本，注册完整 API 并运行
         let result = sandboxed.ctx.with(|ctx| {
             // 注册完整的 PrismContext API（§5.2）
-            self.register_api(&ctx, config, &collector, &logs_for_api, script_name)?;
+            self.register_api(&ctx, &shared_config, &collector, &logs_for_api, script_name)?;
 
             // 沙箱加固（即使词法验证被 Unicode/间接调用绕过，运行时也能阻止对危险 API 的访问）
             let harden_result: std::result::Result<(), rquickjs::Error> =
@@ -769,8 +777,10 @@ impl ScriptRuntime {
         // 停止超时线程
         let duration_us = sandboxed.shutdown();
 
-        // 收集脚本生成的 Patch
-        let patches = collector.drain_patches();
+        // 收集脚本生成的 Patch：先是 utils.* / config.set 对配置的修改
+        // （按顶层字段生成 $override），再是 patch.add() 显式注册的 Patch。
+        let mut patches = structured_api_patches(config, &shared_config, script_name);
+        patches.extend(collector.drain_patches());
 
         match result {
             Ok(()) => {
@@ -914,11 +924,13 @@ impl ScriptRuntime {
 
         let script_logs: Arc<Mutex<Vec<LogEntry>>> = Arc::new(Mutex::new(Vec::with_capacity(64)));
         let logs_for_api = Arc::clone(&script_logs);
+        // utils.* / config.set 修改的共享配置
+        let shared_config = Arc::new(Mutex::new(config.clone()));
         let collector = Arc::new(PatchCollector::new());
 
         let result = sandboxed.ctx.with(|ctx| {
             // 注册 API
-            self.register_api(&ctx, config, &collector, &logs_for_api, script_name)?;
+            self.register_api(&ctx, &shared_config, &collector, &logs_for_api, script_name)?;
 
             // 沙箱加固
             let harden_result: std::result::Result<(), rquickjs::Error> =
@@ -938,6 +950,8 @@ if (typeof main !== 'function') {{
     return {{ success: false, error: 'Script must define a main(config) function' }};
 }}
 var __config_obj = config.get('');
+// 登记 main 的 config 对象，utils.* / config.* 与它保持同步
+globalThis.__prism_bound_cfg = __config_obj;
 var __result = main(__config_obj);
 // 拒绝 null、非对象、数组、Promise、以及带有 toJSON 方法的对象（防止序列化为非对象）
 if (__result === null || typeof __result !== 'object' || Array.isArray(__result)
@@ -1582,3 +1596,40 @@ fn is_id_byte(b: u8) -> bool {
 
 #[cfg(test)]
 mod tests;
+
+/// 把 `utils.*` / `config.set` 在 execute 模式下对配置的修改转换成 Patch：
+/// 每个被改动的顶层字段生成一个 `$override`，新增字段同样处理，被删除的字段写成 null。
+fn structured_api_patches(
+    original: &serde_json::Value,
+    shared: &Arc<Mutex<serde_json::Value>>,
+    script_name: &str,
+) -> Vec<clash_prism_core::ir::Patch> {
+    use clash_prism_core::ir::{Patch, PatchOp};
+    use clash_prism_core::scope::Scope;
+    use clash_prism_core::source::PatchSource;
+
+    let after = shared.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let (Some(before_map), Some(after_map)) = (original.as_object(), after.as_object()) else {
+        return Vec::new();
+    };
+    let mut keys: Vec<&String> = after_map.keys().chain(before_map.keys()).collect();
+    keys.sort();
+    keys.dedup();
+    let mut out = Vec::new();
+    for k in keys {
+        let b = before_map.get(k);
+        let a = after_map.get(k);
+        if a == b {
+            continue;
+        }
+        let value = a.cloned().unwrap_or(serde_json::Value::Null);
+        out.push(Patch::new(
+            PatchSource::script(script_name),
+            Scope::Global,
+            k.clone(),
+            PatchOp::Override,
+            value,
+        ));
+    }
+    out
+}

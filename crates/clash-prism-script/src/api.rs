@@ -60,6 +60,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use rquickjs::function::{Opt, Rest};
 use rquickjs::{Ctx, Function, IntoJs, Object, Result as RjsResult, Value};
 
 use clash_prism_core::ir::{Patch, PatchOp};
@@ -678,6 +679,9 @@ impl PrismApi {
         // ── 注册 log 对象 ──
         Self::register_log(ctx, &globals, log_collector, max_log_entries)?;
 
+        // ── main(config) 模式下让 utils / config 与 main 的 config 对象保持同步 ──
+        Self::install_main_config_sync(ctx, &globals, Arc::clone(&config))?;
+
         // ── 安全加固：冻结所有注入的 API 对象 ──
         //防止恶意脚本覆盖 ctx.utils, ctx.log 等方法
         // Object.freeze() 使对象不可扩展、不可删除、属性不可重新配置
@@ -694,6 +698,77 @@ impl PrismApi {
         "#;
         let _: std::result::Result<(), rquickjs::Error> = ctx.eval(freeze_script);
 
+        Ok(())
+    }
+
+    /// `main(config)` 模式里，用户既可能直接改 `config.rules`，也可能调用
+    /// `utils.rules.prepend(...)` 等结构化工具。两者必须作用在同一份数据上，
+    /// 否则其中一方的修改会丢失。
+    ///
+    /// 做法：wrapper 在调用 `main` 前把传给它的对象登记为 `__prism_bound_cfg`。
+    /// 每次调用 `utils.*` / `config.*` 之前，先把这个对象读回共享配置；
+    /// 调用之后，再把共享配置写回这个对象。没有登记时（普通 execute 模式）不做任何事。
+    fn install_main_config_sync<'js>(
+        ctx: &Ctx<'js>,
+        globals: &Object<'js>,
+        config: Arc<std::sync::Mutex<serde_json::Value>>,
+    ) -> RjsResult<()> {
+        let cfg_pull = Arc::clone(&config);
+        let pull = Function::new(ctx.clone(), move |obj: Value<'js>| -> RjsResult<()> {
+            let json = js_value_to_json(&obj);
+            if json.is_object() {
+                *cfg_pull.lock().unwrap_or_else(|e| e.into_inner()) = json;
+            }
+            Ok(())
+        })?;
+        let cfg_push = Arc::clone(&config);
+        let push = Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, obj: Object<'js>| -> RjsResult<()> {
+                let snapshot = cfg_push.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let Some(map) = snapshot.as_object() else {
+                    return Ok(());
+                };
+                let existing: Vec<String> = obj.keys::<String>().filter_map(Result::ok).collect();
+                for k in existing {
+                    if !map.contains_key(&k) {
+                        obj.remove(k.as_str())?;
+                    }
+                }
+                for (k, v) in map {
+                    obj.set(k.as_str(), json_value_to_rquickjs(v, &ctx)?)?;
+                }
+                Ok(())
+            },
+        )?;
+        globals.set("__prism_cfg_pull", pull)?;
+        globals.set("__prism_cfg_push", push)?;
+        let wrap_script = r#"
+            (function() {
+                var pull = globalThis.__prism_cfg_pull;
+                var push = globalThis.__prism_cfg_push;
+                delete globalThis.__prism_cfg_pull;
+                delete globalThis.__prism_cfg_push;
+                function wrap(obj) {
+                    Object.keys(obj).forEach(function(k) {
+                        var f = obj[k];
+                        if (typeof f !== 'function') return;
+                        obj[k] = function() {
+                            var bound = globalThis.__prism_bound_cfg;
+                            if (bound) pull(bound);
+                            var r = f.apply(this, arguments);
+                            if (bound) push(bound);
+                            return r;
+                        };
+                    });
+                }
+                wrap(utils.proxies);
+                wrap(utils.rules);
+                wrap(utils.groups);
+                wrap(config);
+            })()
+        "#;
+        ctx.eval::<(), _>(wrap_script)?;
         Ok(())
     }
 
@@ -1119,8 +1194,9 @@ impl PrismApi {
                 };
                 for item in &proxies_arr {
                     let js_val = json_value_to_rquickjs(item, &ctx)?;
-                    let keep: bool = pred_fn.call((js_val,))?;
-                    if keep {
+                    // 与文档一致：谓词返回 true 的代理被删除
+                    let matched: bool = pred_fn.call((js_val,))?;
+                    if !matched {
                         remaining.push(item.clone());
                     } else {
                         removed += 1;
@@ -1140,7 +1216,8 @@ impl PrismApi {
         let cfg = Arc::clone(&config);
         let sort_fn = Function::new(
             ctx.clone(),
-            move |_ctx: Ctx<'js>, field: String, order: Option<String>| -> RjsResult<()> {
+            move |_ctx: Ctx<'js>, field: String, order: Opt<String>| -> RjsResult<()> {
+                let order = order.0;
                 let order_asc = order.as_deref().unwrap_or("asc") != "desc";
                 let mut cfg_mut = cfg.lock().unwrap_or_else(|e| e.into_inner());
                 sort_proxies_in_config(&mut cfg_mut, &field, order_asc);
@@ -1153,7 +1230,8 @@ impl PrismApi {
         let cfg = Arc::clone(&config);
         let dedup_fn = Function::new(
             ctx.clone(),
-            move |_ctx: Ctx<'js>, by: Option<Value<'js>>| -> RjsResult<usize> {
+            move |_ctx: Ctx<'js>, by: Opt<Value<'js>>| -> RjsResult<usize> {
+                let by = by.0;
                 let fields = parse_by_fields(by);
                 let mut cfg_mut = cfg.lock().unwrap_or_else(|e| e.into_inner());
                 Ok(deduplicate_proxies_in_config(&mut cfg_mut, &fields))
@@ -1211,15 +1289,15 @@ impl PrismApi {
         let cfg = Arc::clone(&config);
         let prepend_fn = Function::new(
             ctx.clone(),
-            move |_ctx: Ctx<'js>, rules: Vec<String>| -> RjsResult<()> {
+            move |_ctx: Ctx<'js>, args: Rest<Value<'js>>| -> RjsResult<()> {
+                let rules = flatten_string_args(args)?;
                 let mut cfg_mut = cfg.lock().unwrap_or_else(|e| e.into_inner());
                 modify_rules_array(&mut cfg_mut, |arr| {
-                    let mut reversed: Vec<serde_json::Value> = rules
-                        .iter()
-                        .map(|r| serde_json::Value::String(r.clone()))
-                        .collect();
-                    reversed.reverse();
-                    arr.splice(0..0, reversed);
+                    // 与 Array.prototype.unshift 一致：prepend(a, b) 得到 [a, b, ...原规则]
+                    arr.splice(
+                        0..0,
+                        rules.iter().map(|r| serde_json::Value::String(r.clone())),
+                    );
                 });
                 Ok(())
             },
@@ -1230,7 +1308,8 @@ impl PrismApi {
         let cfg = Arc::clone(&config);
         let append_fn = Function::new(
             ctx.clone(),
-            move |_ctx: Ctx<'js>, rules: Vec<String>| -> RjsResult<()> {
+            move |_ctx: Ctx<'js>, args: Rest<Value<'js>>| -> RjsResult<()> {
+                let rules = flatten_string_args(args)?;
                 let mut cfg_mut = cfg.lock().unwrap_or_else(|e| e.into_inner());
                 modify_rules_array(&mut cfg_mut, |arr| {
                     for rule in &rules {
@@ -1246,7 +1325,8 @@ impl PrismApi {
         let cfg = Arc::clone(&config);
         let insert_at_fn = Function::new(
             ctx.clone(),
-            move |_ctx: Ctx<'js>, index: i32, rules: Vec<String>| -> RjsResult<()> {
+            move |_ctx: Ctx<'js>, index: i32, args: Rest<Value<'js>>| -> RjsResult<()> {
+                let rules = flatten_string_args(args)?;
                 let idx = if index < 0 { 0 } else { index as usize };
                 let mut cfg_mut = cfg.lock().unwrap_or_else(|e| e.into_inner());
                 modify_rules_array(&mut cfg_mut, |arr| {
@@ -1270,8 +1350,9 @@ impl PrismApi {
             let mut remaining = Vec::new();
             let mut removed = 0usize;
             for item in &rules_arr {
-                let keep: bool = pred_fn.call((item.clone(),))?;
-                if keep {
+                // 与文档一致：谓词返回 true 的规则被删除
+                let matched: bool = pred_fn.call((item.clone(),))?;
+                if !matched {
                     remaining.push(serde_json::Value::String(item.clone()));
                 } else {
                     removed += 1;
@@ -1330,7 +1411,8 @@ impl PrismApi {
         let cfg = Arc::clone(&config);
         let add_proxy_fn = Function::new(
             ctx.clone(),
-            move |_ctx: Ctx<'js>, group_name: String, proxy_names: Vec<String>| -> RjsResult<()> {
+            move |_ctx: Ctx<'js>, group_name: String, args: Rest<Value<'js>>| -> RjsResult<()> {
+                let proxy_names = flatten_string_args(args)?;
                 let mut cfg_mut = cfg.lock().unwrap_or_else(|e| e.into_inner());
                 add_proxies_to_group(&mut cfg_mut, &group_name, &proxy_names);
                 Ok(())
@@ -1342,7 +1424,8 @@ impl PrismApi {
         let cfg = Arc::clone(&config);
         let remove_proxy_fn = Function::new(
             ctx.clone(),
-            move |_ctx: Ctx<'js>, group_name: String, proxy_names: Vec<String>| -> RjsResult<()> {
+            move |_ctx: Ctx<'js>, group_name: String, args: Rest<Value<'js>>| -> RjsResult<()> {
+                let proxy_names = flatten_string_args(args)?;
                 let mut cfg_mut = cfg.lock().unwrap_or_else(|e| e.into_inner());
                 remove_proxies_from_group(&mut cfg_mut, &group_name, &proxy_names);
                 Ok(())
@@ -1388,7 +1471,8 @@ impl PrismApi {
     ) -> RjsResult<Function<'js>> {
         Function::new(
             ctx.clone(),
-            move |ctx, key: Option<String>| -> RjsResult<Value<'js>> {
+            move |ctx, key: Opt<String>| -> RjsResult<Value<'js>> {
+                let key = key.0;
                 let cfg_read = config.lock().unwrap_or_else(|e| e.into_inner());
                 // None 表示获取根配置，Some(k) 表示路径查询
                 let key = key.unwrap_or_default();
@@ -1527,8 +1611,20 @@ impl PrismApi {
     fn make_utils_includes<'js>(ctx: &Ctx<'js>) -> RjsResult<Function<'js>> {
         Function::new(
             ctx.clone(),
-            move |_: Ctx<'js>, haystack: String, needle: String| -> RjsResult<bool> {
-                Ok(haystack.contains(&needle))
+            move |_: Ctx<'js>, haystack: Value<'js>, needle: Value<'js>| -> RjsResult<bool> {
+                // 文档写法 includes(arr, item)；也兼容旧的 includes(str, substr)
+                if let Some(arr) = haystack.as_array() {
+                    let target = js_value_to_json(&needle);
+                    for v in arr.iter::<Value<'js>>() {
+                        if js_value_to_json(&v?) == target {
+                            return Ok(true);
+                        }
+                    }
+                    return Ok(false);
+                }
+                let h: String = haystack.get()?;
+                let n: String = needle.get()?;
+                Ok(h.contains(&n))
             },
         )
     }
@@ -1740,6 +1836,13 @@ fn js_value_to_json_inner(val: &Value<'_>, depth: usize) -> serde_json::Value {
             Ok(s) => serde_json::Value::String(s),
             Err(_) => serde_json::Value::Null,
         }
+    } else if let Some(arr) = val.as_array() {
+        // 数组必须先于普通对象判断：JS 数组也是对象，先走 as_object 会被转成 {"0": ...}
+        let mut vec = Vec::new();
+        for v in arr.iter::<Value>().flatten() {
+            vec.push(js_value_to_json_inner(&v, depth + 1));
+        }
+        serde_json::Value::Array(vec)
     } else if let Some(obj) = val.as_object() {
         let mut map = serde_json::Map::new();
         for k in obj.keys::<String>().flatten() {
@@ -1748,12 +1851,6 @@ fn js_value_to_json_inner(val: &Value<'_>, depth: usize) -> serde_json::Value {
             }
         }
         serde_json::Value::Object(map)
-    } else if let Some(arr) = val.as_array() {
-        let mut vec = Vec::new();
-        for v in arr.iter::<Value>().flatten() {
-            vec.push(js_value_to_json_inner(&v, depth + 1));
-        }
-        serde_json::Value::Array(vec)
     } else {
         // 而非 Debug 格式字符串（避免 JSON 序列化时产生非法内容）
         tracing::warn!(
@@ -1820,18 +1917,54 @@ fn rename_proxies_in_config(
     re: &regex::Regex,
     replacement: &str,
 ) -> usize {
-    let mut count = 0;
+    let mut renamed: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     if let Some(arr) = config.get_mut("proxies").and_then(|v| v.as_array_mut()) {
         for proxy in arr.iter_mut() {
-            // 单次 get_mut 获取可变引用，clone 当前值用于比较
             if let Some(name_val) = proxy.get_mut("name")
                 && let Some(old_name) = name_val.as_str()
             {
                 let new_name = re.replace(old_name, replacement).to_string();
                 if new_name != old_name {
+                    renamed.insert(old_name.to_string(), new_name.clone());
                     *name_val = serde_json::Value::String(new_name);
-                    count += 1;
                 }
+            }
+        }
+    }
+    let count = renamed.len();
+    if count == 0 {
+        return 0;
+    }
+    // 同步更新代理组里的引用，否则改名后代理组会引用不存在的节点
+    if let Some(groups) = config
+        .get_mut("proxy-groups")
+        .and_then(|v| v.as_array_mut())
+    {
+        for group in groups.iter_mut() {
+            if let Some(members) = group.get_mut("proxies").and_then(|v| v.as_array_mut()) {
+                for m in members.iter_mut() {
+                    if let Some(new) = m.as_str().and_then(|n| renamed.get(n)) {
+                        *m = serde_json::Value::String(new.clone());
+                    }
+                }
+            }
+        }
+    }
+    // 规则的策略字段直接写节点名时同样更新（如 DOMAIN,a.com,节点名[,no-resolve]）
+    if let Some(rules) = config.get_mut("rules").and_then(|v| v.as_array_mut()) {
+        for rule in rules.iter_mut() {
+            let Some(text) = rule.as_str() else { continue };
+            let mut parts: Vec<String> = text.split(',').map(str::to_string).collect();
+            let idx = if parts.first().is_some_and(|t| t == "MATCH") {
+                1
+            } else if parts.last().is_some_and(|p| p == "no-resolve") && parts.len() >= 4 {
+                parts.len() - 2
+            } else {
+                parts.len().saturating_sub(1)
+            };
+            if let Some(new) = parts.get(idx).and_then(|t| renamed.get(t)) {
+                parts[idx] = new.clone();
+                *rule = serde_json::Value::String(parts.join(","));
             }
         }
     }
@@ -2274,6 +2407,22 @@ fn value_type_name(val: &serde_json::Value) -> &'static str {
 // ══════════════════════════════════════════════════════════
 // 测试
 // ══════════════════════════════════════════════════════════
+
+/// 变参 API（`prepend(a, b)`、`addProxy(g, a, b)`）的参数展开：
+/// 每个参数可以是字符串，也可以是字符串数组（兼容旧的数组写法）。
+fn flatten_string_args<'js>(args: Rest<Value<'js>>) -> RjsResult<Vec<String>> {
+    let mut out = Vec::new();
+    for v in args.0 {
+        if let Some(arr) = v.as_array() {
+            for item in arr.iter::<String>() {
+                out.push(item?);
+            }
+        } else {
+            out.push(v.get::<String>()?);
+        }
+    }
+    Ok(out)
+}
 
 #[cfg(test)]
 mod tests {

@@ -81,6 +81,27 @@ fn default_timeout() -> u64 {
     5000 // 5 秒
 }
 
+/// 当前引擎版本（所有 clash-prism-* crate 同版本发布）。
+pub const ENGINE_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// 解析 `x.y.z`（允许前缀 `>=`、`v`，允许省略 patch / minor）。
+fn parse_version(s: &str) -> Option<(u64, u64, u64)> {
+    let s = s
+        .trim()
+        .trim_start_matches(">=")
+        .trim()
+        .trim_start_matches('v');
+    let core = s.split(['-', '+']).next()?;
+    let mut it = core.split('.');
+    let major = it.next()?.parse().ok()?;
+    let minor = it.next().map_or(Some(0), |x| x.parse().ok())?;
+    let patch = it.next().map_or(Some(0), |x| x.parse().ok())?;
+    if it.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch))
+}
+
 impl PluginManifest {
     /// 从 JSON 字符串解析清单
     pub fn from_json(json_str: &str) -> Result<Self, serde_json::Error> {
@@ -136,6 +157,21 @@ impl PluginManifest {
 
         if self.entry.is_empty() {
             errors.push("入口文件不能为空".into());
+        }
+
+        if let Some(req) = &self.min_engine_version {
+            match (parse_version(req), parse_version(ENGINE_VERSION)) {
+                (Some(need), Some(have)) if need > have => errors.push(format!(
+                    "插件要求引擎版本 >= {}，当前引擎为 {}",
+                    req.trim(),
+                    ENGINE_VERSION
+                )),
+                (None, _) => errors.push(format!(
+                    "min_engine_version「{}」不是有效的版本号（应为 x.y.z）",
+                    req
+                )),
+                _ => {}
+            }
         }
 
         // 路径遍历防护 — 统一检查（使用 std::path::Component 方式）
@@ -813,5 +849,27 @@ mod tests {
             "包含空格的 ID 应被拒绝，实际错误: {:?}",
             errors
         );
+    }
+}
+
+#[cfg(test)]
+mod engine_version_tests {
+    use super::*;
+
+    fn manifest(min: &str) -> PluginManifest {
+        let json = format!(
+            r#"{{"id":"p","name":"P","version":"1.0.0","type":"config","permissions":[],"hooks":[],"entry":"main.js","min_engine_version":"{min}"}}"#
+        );
+        PluginManifest::from_json(&json).unwrap()
+    }
+
+    #[test]
+    fn min_engine_version_is_enforced() {
+        assert!(manifest("0.1.0").validate().is_ok());
+        assert!(manifest(ENGINE_VERSION).validate().is_ok());
+        let err = manifest("99.0.0").validate().unwrap_err();
+        assert!(err.iter().any(|e| e.contains("99.0.0")), "{err:?}");
+        assert!(manifest("not-a-version").validate().is_err());
+        assert_eq!(parse_version(">=0.3"), Some((0, 3, 0)));
     }
 }

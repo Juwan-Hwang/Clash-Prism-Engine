@@ -171,15 +171,20 @@ pub struct ProxyGroupSmartConfig {
     /// 基于**静态字段**的预筛选表达式
     pub filter: Option<String>,
 
-    /// 测速 URL
+    /// 测速 URL。
+    ///
+    /// Smart Selector 本身不发起网络请求：测速由宿主（GUI 或内核）执行，
+    /// 宿主读取此字段决定测哪个 URL，再把结果喂给 [`NodeHistory`](crate::history::NodeHistory)。
     #[serde(default = "default_test_url")]
     pub url: String,
 
-    /// 测速间隔（秒）
+    /// 测速间隔（秒），供宿主调度测速使用；
+    /// 需要自适应间隔时用 [`AdaptiveScheduler`](crate::scheduler::AdaptiveScheduler)。
     #[serde(default = "default_interval")]
     pub interval: u64,
 
-    /// 容差（毫秒）
+    /// 容差（毫秒）：新节点的 P90 延迟至少比当前节点低这么多才切换。
+    /// 传给 [`SmartScorer::select_with_tolerance`](crate::scorer::SmartScorer::select_with_tolerance)。
     #[serde(default = "default_tolerance")]
     pub tolerance: u64,
 }
@@ -202,6 +207,92 @@ impl Default for ProxyGroupSmartConfig {
             interval: default_interval(),
             tolerance: default_tolerance(),
         }
+    }
+}
+
+/// smart.toml 的 filter 允许直接写字段名（`name.includes('香港')`），
+/// 也允许 DSL 风格的 `p.name`。这里把裸字段名补上 `p.` 前缀，交给统一的求值器。
+fn normalize_filter(expr: &str) -> String {
+    const KEYWORDS: &[&str] = &["true", "false", "null", "undefined"];
+    let chars: Vec<char> = expr.chars().collect();
+    let mut out = String::with_capacity(expr.len() + 8);
+    let mut i = 0;
+    let mut quote: Option<char> = None;
+    while i < chars.len() {
+        let c = chars[i];
+        if let Some(q) = quote {
+            out.push(c);
+            if c == '\\' && i + 1 < chars.len() {
+                out.push(chars[i + 1]);
+                i += 2;
+                continue;
+            }
+            if c == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if c == '\'' || c == '"' || c == '`' {
+            quote = Some(c);
+            out.push(c);
+            i += 1;
+            continue;
+        }
+        if c.is_alphabetic() || c == '_' {
+            let start = i;
+            while i < chars.len() && (chars[i].is_alphanumeric() || chars[i] == '_') {
+                i += 1;
+            }
+            let word: String = chars[start..i].iter().collect();
+            let after_dot = out.ends_with('.');
+            let is_p_access = word == "p" && matches!(chars.get(i), Some('.' | '['));
+            if !after_dot && !is_p_access && !KEYWORDS.contains(&word.as_str()) {
+                out.push_str("p.");
+            }
+            out.push_str(&word);
+            continue;
+        }
+        out.push(c);
+        i += 1;
+    }
+    out
+}
+
+impl ProxyGroupSmartConfig {
+    /// 节点（mihomo `proxies` 里的一项，JSON 形式）是否通过本组的 `filter`。
+    ///
+    /// 未设置 `filter` 时所有节点都通过。表达式语法与 DSL `$filter` 相同。
+    ///
+    /// # Errors
+    ///
+    /// 表达式无法解析或求值时返回错误信息。
+    pub fn matches(&self, proxy: &serde_json::Value) -> Result<bool, String> {
+        match &self.filter {
+            None => Ok(true),
+            Some(expr) => {
+                clash_prism_core::executor::evaluate_predicate(&normalize_filter(expr), proxy)
+                    .map_err(|e| e.to_string())
+            }
+        }
+    }
+
+    /// 从 `proxies` 中挑出本组的候选节点（按原顺序）。
+    ///
+    /// # Errors
+    ///
+    /// 表达式无法解析或求值时返回错误信息。
+    pub fn candidates<'a>(
+        &self,
+        proxies: &'a [serde_json::Value],
+    ) -> Result<Vec<&'a serde_json::Value>, String> {
+        let mut out = Vec::new();
+        for p in proxies {
+            if self.matches(p)? {
+                out.push(p);
+            }
+        }
+        Ok(out)
     }
 }
 
@@ -273,6 +364,23 @@ impl SmartConfig {
             if let Some(filter) = &group_config.filter {
                 if filter.trim().is_empty() {
                     errors.push(format!("proxy-groups.{}.filter 不能为空字符串", group_name));
+                }
+                // 用真实求值器检查语法：对一个字段齐全的示例节点求值，
+                // 只把语法错误 / 不支持的写法 / 正则错误报为错误。
+                let sample = serde_json::json!({
+                    "name": "", "type": "", "server": "", "port": 0,
+                    "udp": false, "tls": false, "network": "", "cipher": ""
+                });
+                if let Err(e) = clash_prism_core::executor::evaluate_predicate(
+                    &normalize_filter(filter),
+                    &sample,
+                ) && matches!(
+                    e,
+                    clash_prism_core::executor::ExprError::ParseError(_)
+                        | clash_prism_core::executor::ExprError::Unsupported(_)
+                        | clash_prism_core::executor::ExprError::RegexError(_)
+                ) {
+                    errors.push(format!("proxy-groups.{}.filter 无效: {}", group_name, e));
                 }
                 // 括号匹配检查
                 let mut depth = 0i32;
@@ -446,5 +554,65 @@ mod tests {
             "解析后的配置应通过验证，错误: {:?}",
             parsed.validate().unwrap_err()
         );
+    }
+}
+
+#[cfg(test)]
+mod group_filter_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn filter_selects_candidates() {
+        let g = ProxyGroupSmartConfig {
+            filter: Some("p.type === 'ss' && p.name.includes('US')".into()),
+            ..Default::default()
+        };
+        let proxies = vec![
+            json!({"name": "US 01", "type": "ss"}),
+            json!({"name": "US 02", "type": "vmess"}),
+            json!({"name": "HK 01", "type": "ss"}),
+        ];
+        let c = g.candidates(&proxies).unwrap();
+        assert_eq!(c.len(), 1);
+        assert_eq!(c[0]["name"], "US 01");
+        assert!(
+            ProxyGroupSmartConfig::default()
+                .matches(&proxies[1])
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn validate_rejects_broken_filter_and_accepts_good_one() {
+        let toml_ok = "[proxy-groups.auto]\nfilter = \"p.type == 'ss'\"\n";
+        assert!(SmartConfig::from_toml(toml_ok).unwrap().validate().is_ok());
+        let toml_bad = "[proxy-groups.auto]\nfilter = \"p.type ==\"\n";
+        assert!(
+            SmartConfig::from_toml(toml_bad)
+                .unwrap()
+                .validate()
+                .is_err()
+        );
+    }
+}
+
+#[cfg(test)]
+mod normalize_tests {
+    use super::normalize_filter;
+
+    #[test]
+    fn bare_fields_get_prefixed() {
+        assert_eq!(
+            normalize_filter("name.includes('香港')"),
+            "p.name.includes('香港')"
+        );
+        assert_eq!(normalize_filter("p.type == 'ss'"), "p.type == 'ss'");
+        assert_eq!(
+            normalize_filter("type == 'ss' && port > 1"),
+            "p.type == 'ss' && p.port > 1"
+        );
+        assert_eq!(normalize_filter("udp == true"), "p.udp == true");
+        assert_eq!(normalize_filter("name == 'a b'"), "p.name == 'a b'");
     }
 }

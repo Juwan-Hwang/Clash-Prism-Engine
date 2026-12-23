@@ -325,6 +325,7 @@ impl PluginLoader {
 
         // 执行脚本
         let result = runtime.execute(&script, &format!("plugin:{}", plugin_id), config);
+        let result = enforce_config_write(&plugin.manifest, plugin_id, result);
 
         tracing::info!(
             plugin = plugin_id,
@@ -580,6 +581,8 @@ var __prism_hook_result = undefined;
                         )
                     };
 
+                    let exec_result =
+                        enforce_config_write(&plugin.manifest, plugin_id, exec_result);
                     results.push((plugin_id.to_string(), exec_result));
                 }
                 None => {
@@ -712,6 +715,26 @@ impl Default for PluginLoader {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// 没有声明 `config:write` 的插件不允许修改配置：产生了 Patch 就判为失败并丢弃这些 Patch。
+fn enforce_config_write(
+    manifest: &PluginManifest,
+    plugin_id: &str,
+    mut result: ScriptResult,
+) -> ScriptResult {
+    if !result.patches.is_empty()
+        && !is_permitted(&manifest.permissions, PermissionAction::ConfigWrite)
+    {
+        let n = result.patches.len();
+        result.patches.clear();
+        result.success = false;
+        result.error = Some(format!(
+            "插件 '{}' 未声明 'config:write' 权限，却产生了 {} 个配置修改，已拒绝",
+            plugin_id, n
+        ));
+    }
+    result
 }
 
 #[cfg(test)]

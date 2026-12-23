@@ -7,6 +7,61 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-23
+
+0.3.0 发布后对全部公开功能逐项做了端到端验证（每个 DSL 特性、每个脚本 API、每个 CLI 子命令），修复了以下问题，并为每个问题补了回归测试。
+
+### Fixed — 脚本（clash-prism-script）
+
+- **`utils.proxies` / `utils.rules` / `utils.groups` 与 `config.set` 的修改从未生效** — 两种写法下都只改了一份内部副本：`main(config)` 写法只采用 `main` 返回的对象，直接执行写法只返回 `patch.add` 注册的 Patch。现在 `main(config)` 写法中 `utils.*` 与直接修改 `config` 作用于同一份数据，可以混用；直接执行写法中这些修改按顶层字段生成 `$override` Patch
+- **脚本中任何 `f.call()` / `f.apply()` 都会栈溢出** — 递归深度钩子替换的 `call` 与 `apply` 互相调用。现已修复，递归深度限制仍然生效
+- **JS 数组被转换成对象** — `patch.add`、`config.set`、`store.set`、`utils.groups.create` 中的数组值会变成 `{"0": ..., "1": ...}`
+- **`utils.proxies.remove(pred)` / `utils.rules.remove(pred)` 行为与文档相反** — 以前删除的是 pred 为假的元素，现在删除 pred 为真的元素
+- **`utils.rules.prepend/append/insertAt`、`utils.groups.addProxy/removeProxy` 不接受文档中的变参写法** — `prepend('A', 'B')` 会抛 TypeError；现在接受变参，也兼容数组。`prepend` 以前会把多条规则倒序插入，现在按给出的顺序
+- **可选参数不传时报错** — `utils.proxies.deduplicate()`、`utils.proxies.sort(field)`、`config.get()`
+- **`utils.includes(arr, item)` 与文档签名不符** — 以前只接受两个字符串；现在按文档判断数组包含，仍兼容字符串子串判断
+- **`utils.proxies.rename` 不更新引用** — 改名后代理组和规则里仍是旧名字；现在同步更新
+
+### Fixed — DSL 与执行器（clash-prism-dsl / clash-prism-core）
+
+- **与 `$default` 等操作写在同一字段下的普通键被丢弃** — 例如 `dns: { enable: true, $default: {...} }` 中的 `enable: true` 不会生效
+- **单条规则的 `__when__`（除 `enabled` 外）从不求值** — `platform` / `ssid` / `profile` / `core` / `time` 条件的规则会以对象形式原样写入 `rules`，生成 mihomo 无法加载的配置。现在按当前上下文求值；条件写错时解析阶段报错
+- **`$transform: "({...p, name: ...})"` 报错** — 架构文档中的示例写法，现在支持外层括号
+- **`/pattern/.test(p.field)` 不可用** — 现在支持，并支持 `/pattern/i`；`p.field.match(/pattern/i)` 的 `i` 标志以前被忽略
+- **比较缺失字段时报错并保留元素** — 例如 `$filter: "p.tls === true"` 会保留没有 `tls` 字段的节点；现在缺失字段按 `undefined` 处理
+- **`FileWatcher` 只重新编译发生变化的文件** — 其他文件的 Patch 会从输出中丢失；现在每次变化都完整重新编译
+- **HTTP 热重载走系统代理** — 设置了 `HTTP_PROXY` / `ALL_PROXY` 时，发往本机内核 external-controller 的请求会经过代理而失败（同时会把 secret 发给代理）；现在直连，超时 10 秒
+
+### Fixed — GUI 接入层（clash-prism-extension）
+
+- **`start_watching` 在没有任何文件变化时也反复编译和写配置** — 现在只在 `.prism.yaml` / `.prism.yml` 变化时编译
+- **重复 `apply` 会叠加规则** — 宿主的 `read_running_config` 返回上一次的输出时，`$prepend` / `$append` 每次都会再插一遍；现在不会重复插入相同条目（`$transform` 等非幂等操作仍建议基于未经处理的配置执行）
+- **`ApplyOptions.skip_disabled_patches = false` 不起作用** — 现在会编译被 `toggle_group` 停用的 `*.prism.yaml.disabled` 文件
+- 验证失败的提示不再声称执行了 `mihomo -t`
+
+### Fixed — 插件与 Smart（clash-prism-plugin / clash-prism-smart）
+
+- **`min_engine_version` 从未校验** — 现在加载时拒绝要求更高引擎版本的插件
+- **`config:write` 权限从未校验** — 未声明该权限的插件修改配置时，结果被拒绝
+- **`SmartConfig.proxy_groups` 从未被读取** — 新增 `ProxyGroupSmartConfig::matches` / `candidates`（按 `filter` 选出候选节点）与 `SmartScorer::select_with_tolerance`（`tolerance` 语义同 url-test）；`validate()` 会检查 `filter` 表达式
+
+### Fixed — 命令行（prism-cli / clash-prism-ext）
+
+- **`apply --validate` 不做任何验证** — 现在用内置校验器检查结果，有错误时不写入并以非 0 退出
+- **`--skip-disabled` 无法关闭** — 现在可写 `--skip-disabled false`
+- **`--output json` / `ndjson` 的输出无法解析** — 事件信息混在 stdout，现在写到 stderr
+- **`status` 永远显示未运行、未编译** — 现在列出 Patch 文件、`serve` 是否在运行（读 PID 锁）与 API 密钥文件
+- **`plugin list` 永远为空、`plugin execute` 丢弃结果** — `plugin list <dir>` 扫描目录；`plugin execute` 支持 `--config` / `--out`；`plugin load` 更名为 `plugin check`（保留别名）
+- **`run` 丢弃脚本结果、失败时退出码为 0** — 新增 `--out`，失败时非 0 退出
+- 日志过滤目标写错 crate 名，未设置 `RUST_LOG` 时 CLI 自身日志不显示；日志改写到 stderr，重定向到文件时不再带颜色控制码
+- 去掉 CLI 与 `gen-schema` 输出中剩余的 emoji
+- **`clash-prism-ext init` 生成的模板无法编译** — 宏卫生导致 `ext` 未定义、依赖未声明的 `uuid`、缺少 `tauri::{Manager, Emitter}` 导入
+
+### Changed
+
+- `utils.rules.prepend` 的插入顺序、`remove(pred)` 的语义、`utils.*` 开始真正修改输出，以上三点会改变依赖旧（错误）行为的脚本的结果
+- README 中英文重写，所有示例均经实际运行验证
+
 ## [0.3.0] - 2026-12-22
 
 版本说明：GitHub 上已有一个 v0.2.0 tag（2026-04，对应旧代码，当时各 crate 仍为 0.1.x），为避免冲突，本次所有 crate 统一跳到 0.3.0，此后 git tag 与 crates.io 版本一一对应。

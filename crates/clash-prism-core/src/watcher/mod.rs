@@ -605,7 +605,18 @@ impl FileWatcher {
 
         // This ensures all patches from all changed files are collected and
         // executed together, preserving cross-file dependencies.
-        match callback.on_batch_change(&unique) {
+        // 任何一个文件变化都重新编译目录下的全部 .prism 文件：
+        // 输出是 base_config + 所有文件的 Patch，只编译变化的文件会丢掉其余文件的修改。
+        let all: Vec<FileChangeEvent> =
+            walkdir_prism_files(&self.config.watch_dir, &self.config.skip_dirs)
+                .into_iter()
+                .map(|path| FileChangeEvent {
+                    path,
+                    kind: ChangeKind::Modified,
+                })
+                .collect();
+
+        match callback.on_batch_change(&all) {
             Ok(stats) => {
                 tracing::info!("{}", stats);
             }

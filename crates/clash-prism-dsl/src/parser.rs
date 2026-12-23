@@ -118,8 +118,18 @@ impl DslParser {
                     if has_dsl_op {
                         // 将内层映射的所有键值对直接作为该路径的操作
                         let entry = path_groups.entry(path).or_default();
+                        // $ 操作直接作为该路径的操作；同级的普通键收集为 { 路径键: {...} }，
+                        // 以 DeepMerge 与这些操作一起执行（否则会被丢弃或丢失键名）。
+                        let mut plain = serde_yaml_ng::Mapping::new();
                         for (inner_key, inner_val) in inner_mapping {
-                            entry.insert(inner_key.clone(), inner_val.clone());
+                            if inner_key.as_str().is_some_and(|k| k.starts_with('$')) {
+                                entry.insert(inner_key.clone(), inner_val.clone());
+                            } else {
+                                plain.insert(inner_key.clone(), inner_val.clone());
+                            }
+                        }
+                        if !plain.is_empty() {
+                            entry.insert(key.clone(), serde_yaml_ng::Value::Mapping(plain));
                         }
                         continue;
                     }
@@ -321,8 +331,18 @@ impl DslParser {
                         .any(|k| k.as_str().map(|s| s.starts_with('$')).unwrap_or(false));
                     if has_dsl_op {
                         let entry = path_groups.entry(path).or_default();
+                        // $ 操作直接作为该路径的操作；同级的普通键收集为 { 路径键: {...} }，
+                        // 以 DeepMerge 与这些操作一起执行（否则会被丢弃或丢失键名）。
+                        let mut plain = serde_yaml_ng::Mapping::new();
                         for (inner_key, inner_val) in inner_mapping {
-                            entry.insert(inner_key.clone(), inner_val.clone());
+                            if inner_key.as_str().is_some_and(|k| k.starts_with('$')) {
+                                entry.insert(inner_key.clone(), inner_val.clone());
+                            } else {
+                                plain.insert(inner_key.clone(), inner_val.clone());
+                            }
+                        }
+                        if !plain.is_empty() {
+                            entry.insert(key.clone(), serde_yaml_ng::Value::Mapping(plain));
                         }
                         continue;
                     }
@@ -483,7 +503,13 @@ impl DslParser {
                         file: file_path.clone(),
                         line: None,
                     })?;
-                    prepend_val = Some(process_conditional_array_items(&raw_val));
+                    prepend_val = Some(process_conditional_array_items(&raw_val).map_err(
+                        |message| PrismError::DslParse {
+                            message,
+                            file: file_path.clone(),
+                            line: None,
+                        },
+                    )?);
                 }
                 "$append" => {
                     has_ops = true;
@@ -492,7 +518,13 @@ impl DslParser {
                         file: file_path.clone(),
                         line: None,
                     })?;
-                    append_val = Some(process_conditional_array_items(&raw_val));
+                    append_val = Some(process_conditional_array_items(&raw_val).map_err(
+                        |message| PrismError::DslParse {
+                            message,
+                            file: file_path.clone(),
+                            line: None,
+                        },
+                    )?);
                 }
                 "$default" => {
                     has_ops = true;
@@ -654,12 +686,21 @@ impl DslParser {
                     value: default.clone(),
                 });
                 (PatchOp::SetDefault, default)
-            } else if let Some(merge) = merge_val {
+            } else if let Some(merge) = merge_val.take() {
                 (PatchOp::DeepMerge, merge)
             } else {
                 tracing::warn!("compile_path_group: 未预期的操作组合，跳过该路径: {}", path);
                 return Ok(None);
             };
+
+        // 普通键（DeepMerge）与 $default / $filter 等写在同一路径下时，也要执行，
+        // 不能因为走了其它分支就被丢掉。
+        if let Some(merge) = merge_val.take() {
+            sub_ops.push(SubOp {
+                op: PatchOp::DeepMerge,
+                value: merge,
+            });
+        }
 
         let mut patch = Patch::new(source, scope.clone(), path, op, value);
 
@@ -1065,10 +1106,12 @@ fn yaml_value_to_json_inner(
 /// - `{ __when__: { enabled: true }, __rule__: "DOMAIN-SUFFIX,example.com,PROXY" }` -> included as string
 /// - `{ __when__: { platform: macos }, __rule__: "DOMAIN-SUFFIX,example.com,PROXY" }` -> kept as-is for runtime eval
 /// - Plain strings -> kept as-is
-fn process_conditional_array_items(arr: &serde_json::Value) -> serde_json::Value {
+fn process_conditional_array_items(
+    arr: &serde_json::Value,
+) -> std::result::Result<serde_json::Value, String> {
     let items = match arr.as_array() {
         Some(a) => a,
-        None => return arr.clone(),
+        None => return Ok(arr.clone()),
     };
 
     let mut result = Vec::with_capacity(items.len());
@@ -1102,6 +1145,15 @@ fn process_conditional_array_items(arr: &serde_json::Value) -> serde_json::Value
                         "__when__".to_string(),
                         obj.get("__when__").cloned().unwrap_or_default(),
                     );
+                    // 预编译条件，执行器据此在运行时决定是否保留这条规则
+                    let when_map = match serde_yaml_ng::to_value(when_obj) {
+                        Ok(serde_yaml_ng::Value::Mapping(m)) => m,
+                        _ => return Err(format!("规则 '{}' 的 __when__ 无法解析", rule_str)),
+                    };
+                    let scope = ConditionPrecompiler::compile_when(&when_map)
+                        .map_err(|e| format!("规则 '{}' 的 __when__ 无效: {}", rule_str, e))?;
+                    let scope_json = serde_json::to_value(&scope).map_err(|e| e.to_string())?;
+                    cond_obj.insert("__scope__".to_string(), scope_json);
                     cond_obj.insert(
                         "__rule__".to_string(),
                         serde_json::Value::String(rule_str.to_string()),
@@ -1115,7 +1167,7 @@ fn process_conditional_array_items(arr: &serde_json::Value) -> serde_json::Value
         result.push(item.clone());
     }
 
-    serde_json::Value::Array(result)
+    Ok(serde_json::Value::Array(result))
 }
 
 const LEVENSHTEIN_MAX_LEN: usize = 256;

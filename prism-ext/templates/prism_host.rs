@@ -7,6 +7,8 @@ use clash_prism_extension::{
     ApplyStatus, CoreInfo, PrismEvent, PrismExtension, PrismHost, ProfileInfo,
 };
 use std::path::PathBuf;
+// Tauri 2：path() / get_webview_window() 来自 Manager，emit() 来自 Emitter
+use tauri::{Emitter, Manager};
 
 // ═══════════════════════════════════════════════════════════
 // 第一步：实现 PrismHost trait
@@ -36,7 +38,12 @@ impl PrismHost for MyHost {
         let config_path = self.app.path().app_data_dir()
             .map_err(|e| format!("{}", e))?
             .join("config.yaml");
-        let tmp = config_path.with_extension(format!("yaml.tmp.{}", uuid::Uuid::new_v4()));
+        // 临时文件名带进程号与纳秒时间戳，避免并发写入互相覆盖（不需要额外依赖）
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp = config_path.with_extension(format!("yaml.tmp.{}.{}", std::process::id(), nanos));
         {
             // 使用 OpenOptions 创建文件，写入后调用 sync_all() 再 rename，
             // 确保数据在 rename 之前已持久化到磁盘，防止操作系统崩溃导致数据丢失
@@ -138,13 +145,15 @@ pub fn init_prism(app: &tauri::AppHandle) {
 // 第三步：注册 Tauri Commands（添加到 invoke_handler）
 // ═══════════════════════════════════════════════════════════
 
+// 用法：with_prism!(PRISM, |ext| { ... })。绑定名由调用方给出（宏卫生规则下，
+// 宏内部声明的 `ext` 对调用方的代码块不可见）。
 macro_rules! with_prism {
-    ($ext:expr, $body:expr) => {
+    ($ext:expr, |$e:ident| $body:expr) => {
         match $ext.lock().unwrap_or_else(|e| {
             tracing::error!("PRISM Mutex poisoned in with_prism!, recovering poisoned data");
             e.into_inner()
         }).as_ref() {
-            Some(ext) => $body,
+            Some($e) => $body,
             None => Err("Prism Extension 未初始化，请先调用 init_prism()".into()),
         }
     };
@@ -156,7 +165,7 @@ fn to_json<T: serde::Serialize>(val: T) -> Result<serde_json::Value, String> {
 
 #[tauri::command]
 pub fn prism_apply(options: serde_json::Value) -> Result<serde_json::Value, String> {
-    with_prism!(PRISM, {
+    with_prism!(PRISM, |ext| {
         let opts = clash_prism_extension::ApplyOptions {
             skip_disabled_patches: options.get("skip_disabled_patches").and_then(|v| v.as_bool()).unwrap_or(true),
             validate_output: options.get("validate_output").and_then(|v| v.as_bool()).unwrap_or(false),
@@ -167,57 +176,57 @@ pub fn prism_apply(options: serde_json::Value) -> Result<serde_json::Value, Stri
 
 #[tauri::command]
 pub fn prism_status() -> Result<serde_json::Value, String> {
-    with_prism!(PRISM, { to_json(ext.status()) })
+    with_prism!(PRISM, |ext| { to_json(ext.status()) })
 }
 
 #[tauri::command]
 pub fn prism_list_rules() -> Result<serde_json::Value, String> {
-    with_prism!(PRISM, { to_json(ext.list_rules()?) })
+    with_prism!(PRISM, |ext| { to_json(ext.list_rules()?) })
 }
 
 #[tauri::command]
 pub fn prism_preview_rules(patch_id: String) -> Result<serde_json::Value, String> {
-    with_prism!(PRISM, { to_json(ext.preview_rules(&patch_id)?) })
+    with_prism!(PRISM, |ext| { to_json(ext.preview_rules(&patch_id)?) })
 }
 
 #[tauri::command]
 pub fn prism_is_prism_rule(index: usize) -> Result<serde_json::Value, String> {
-    with_prism!(PRISM, { to_json(ext.is_prism_rule(index)?) })
+    with_prism!(PRISM, |ext| { to_json(ext.is_prism_rule(index)?) })
 }
 
 #[tauri::command]
 pub fn prism_toggle_group(group_id: String, enabled: bool) -> Result<serde_json::Value, String> {
-    with_prism!(PRISM, { to_json(ext.toggle_group(&group_id, enabled)?) })
+    with_prism!(PRISM, |ext| { to_json(ext.toggle_group(&group_id, enabled)?) })
 }
 
 #[tauri::command]
 pub fn prism_get_trace(patch_id: String) -> Result<serde_json::Value, String> {
-    with_prism!(PRISM, { to_json(ext.get_trace(&patch_id)?) })
+    with_prism!(PRISM, |ext| { to_json(ext.get_trace(&patch_id)?) })
 }
 
 #[tauri::command]
 pub fn prism_get_stats() -> Result<serde_json::Value, String> {
-    with_prism!(PRISM, { to_json(ext.get_stats()?) })
+    with_prism!(PRISM, |ext| { to_json(ext.get_stats()?) })
 }
 
 #[tauri::command]
 pub fn prism_list_profiles() -> Result<serde_json::Value, String> {
-    with_prism!(PRISM, { to_json(ext.list_profiles()?) })
+    with_prism!(PRISM, |ext| { to_json(ext.list_profiles()?) })
 }
 
 #[tauri::command]
 pub fn prism_get_core_info() -> Result<serde_json::Value, String> {
-    with_prism!(PRISM, { to_json(ext.get_core_info()?) })
+    with_prism!(PRISM, |ext| { to_json(ext.get_core_info()?) })
 }
 
 #[tauri::command]
 pub fn prism_validate_config(config: String) -> Result<serde_json::Value, String> {
-    with_prism!(PRISM, { to_json(ext.validate_config(&config)?) })
+    with_prism!(PRISM, |ext| { to_json(ext.validate_config(&config)?) })
 }
 
 #[tauri::command]
 pub fn prism_insert_rule(rule: serde_json::Value, position: String) -> Result<serde_json::Value, String> {
-    with_prism!(PRISM, {
+    with_prism!(PRISM, |ext| {
         let pos = match position.as_str() {
             "before_prism" => clash_prism_extension::RuleInsertPosition::BeforePrism,
             "after_prism" => clash_prism_extension::RuleInsertPosition::AfterPrism,
@@ -238,7 +247,7 @@ pub fn prism_insert_rule(rule: serde_json::Value, position: String) -> Result<se
 
 #[tauri::command]
 pub fn prism_insert_rule_str(rule_text: String, position: String) -> Result<serde_json::Value, String> {
-    with_prism!(PRISM, {
+    with_prism!(PRISM, |ext| {
         let pos = match position.as_str() {
             "before_prism" => clash_prism_extension::RuleInsertPosition::BeforePrism,
             "after_prism" => clash_prism_extension::RuleInsertPosition::AfterPrism,
@@ -259,7 +268,7 @@ pub fn prism_insert_rule_str(rule_text: String, position: String) -> Result<serd
 
 #[tauri::command]
 pub fn prism_start_watching(debounce_ms: Option<u64>) -> Result<serde_json::Value, String> {
-    with_prism!(PRISM, {
+    with_prism!(PRISM, |ext| {
         ext.start_watching(debounce_ms.unwrap_or(500))?;
         to_json(serde_json::json!({ "success": true }))
     })
@@ -267,7 +276,7 @@ pub fn prism_start_watching(debounce_ms: Option<u64>) -> Result<serde_json::Valu
 
 #[tauri::command]
 pub fn prism_stop_watching() -> Result<serde_json::Value, String> {
-    with_prism!(PRISM, {
+    with_prism!(PRISM, |ext| {
         ext.stop_watching();
         to_json(serde_json::json!({ "success": true }))
     })

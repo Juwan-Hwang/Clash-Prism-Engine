@@ -31,7 +31,7 @@ fn main() {
     let check_mode = args.iter().any(|a| a == "--check");
 
     if !check_mode {
-        eprintln!("ℹ️  This tool only supports --check mode.");
+        eprintln!("Note: This tool only supports --check mode.");
         eprintln!("   The static prism-schema.json is the authoritative schema.");
         eprintln!("   Edit it directly — this tool verifies operator consistency.");
         eprintln!("   Usage: cargo run --package clash-prism-dsl --bin gen-schema -- --check");

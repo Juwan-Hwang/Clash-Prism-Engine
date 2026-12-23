@@ -35,7 +35,7 @@ use crate::json_path::{
 use crate::trace::{AffectedItem, ExecutionTrace, TraceSummary};
 
 mod expr;
-pub use expr::{ExprValue, evaluate_predicate, evaluate_transform_expr};
+pub use expr::{ExprError, ExprValue, evaluate_predicate, evaluate_transform_expr};
 
 // ── Guarded Fields (§架构文档) ──────────────────────────────────────
 // These fields are managed by the external controller and must NOT be
@@ -707,16 +707,23 @@ impl PatchExecutor {
         config: &mut serde_json::Value,
         patch: &Patch,
     ) -> Result<ExecutionTrace> {
-        let new_items: &[serde_json::Value] = match &patch.value {
+        let resolved = resolve_conditional_items(&patch.value, &self.context);
+        let value = resolved.as_ref().unwrap_or(&patch.value);
+        let new_items: &[serde_json::Value] = match value {
             serde_json::Value::Array(arr) => arr.as_slice(),
-            _ => std::slice::from_ref(&patch.value),
+            _ => std::slice::from_ref(value),
         };
         let items_to_prepend = new_items.len();
         let original_len = get_array_len(config, &patch.path);
 
+        let mut removed_dups = 0usize;
         let actually_prepend;
         if let Some(serde_json::Value::Array(existing)) = get_array_at_path_mut(config, &patch.path)
         {
+            // 幂等：先移除已存在的相同条目，再插到最前。
+            // 规则按首条匹配，后面的重复条目本来就不会生效，所以移除它不改变行为；
+            // 这样对已经包含本次输出的配置再次 apply，也不会把条目叠加一遍。
+            removed_dups = remove_items_present_in(existing, new_items);
             // Batch prepend: O(n+m) instead of O(n*m)
             existing.splice(0..0, new_items.iter().cloned());
             actually_prepend = items_to_prepend;
@@ -757,11 +764,11 @@ impl PatchExecutor {
                 true,
                 TraceSummary::new(
                     actually_prepend,
-                    0,
+                    removed_dups,
                     0,
                     original_len,
-                    original_len,
-                    original_len + actually_prepend,
+                    original_len - removed_dups,
+                    original_len - removed_dups + actually_prepend,
                 ),
                 affected,
                 bulk,
@@ -775,11 +782,11 @@ impl PatchExecutor {
                 true,
                 TraceSummary::new(
                     actually_prepend,
-                    0,
+                    removed_dups,
                     0,
                     original_len,
-                    original_len,
-                    original_len + actually_prepend,
+                    original_len - removed_dups,
+                    original_len - removed_dups + actually_prepend,
                 ),
                 affected,
             )
@@ -797,20 +804,20 @@ impl PatchExecutor {
         patch: &Patch,
     ) -> Result<ExecutionTrace> {
         let original_len = get_array_len(config, &patch.path);
-        let items_to_append = match &patch.value {
-            serde_json::Value::Array(arr) => arr.len(),
-            _ => 1,
-        };
 
         let actually_append;
         if let Some(serde_json::Value::Array(existing)) = get_array_at_path_mut(config, &patch.path)
         {
-            if let serde_json::Value::Array(new_items) = &patch.value {
-                existing.extend(new_items.iter().cloned());
-            } else {
-                existing.push(patch.value.clone());
-            }
-            actually_append = items_to_append;
+            // 幂等：已存在的相同条目不再追加（保留原位置，路由行为不变）。
+            let resolved = resolve_conditional_items(&patch.value, &self.context);
+            let value = resolved.as_ref().unwrap_or(&patch.value);
+            let candidates: &[serde_json::Value] = match value {
+                serde_json::Value::Array(arr) => arr.as_slice(),
+                other => std::slice::from_ref(other),
+            };
+            let fresh = items_not_present_in(existing, candidates);
+            actually_append = fresh.len();
+            existing.extend(fresh);
         } else {
             actually_append = 0;
         }
@@ -1211,9 +1218,9 @@ impl PatchExecutor {
                 triggered = true;
             }
         } else if let Some(target) = get_json_path_mut(config, &patch.path) {
-            // 字段存在 → 仅当值为 null 时注入
-            let should_inject = matches!(target, serde_json::Value::Null);
-            if should_inject {
+            // 字段存在 → 仅当值为 null 时注入（整个字段为单位；已存在的字典不逐项补缺，
+            // 这是 Zephyr 文档承诺的行为：“仅在配置中不存在 dns 字段时注入”）
+            if matches!(target, serde_json::Value::Null) {
                 *target = patch.value.clone();
                 triggered = true;
             }
@@ -1367,6 +1374,55 @@ pub fn apply_override(config: &mut serde_json::Value, path: &str, value: &serde_
             obj.insert(parts[parts.len() - 1].to_string(), value.clone());
         }
     }
+}
+
+/// 从 `existing` 中移除所有与 `new_items` 中某项相等的条目，返回移除数量。
+fn remove_items_present_in(
+    existing: &mut Vec<serde_json::Value>,
+    new_items: &[serde_json::Value],
+) -> usize {
+    if new_items.is_empty() || existing.is_empty() {
+        return 0;
+    }
+    let before = existing.len();
+    if new_items.iter().all(serde_json::Value::is_string) {
+        let set: std::collections::HashSet<&str> = new_items
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .collect();
+        existing.retain(|e| e.as_str().is_none_or(|s| !set.contains(s)));
+    } else {
+        existing.retain(|e| !new_items.contains(e));
+    }
+    before - existing.len()
+}
+
+/// `candidates` 中不在 `existing` 里的条目（保持顺序，且自身去重）。
+fn items_not_present_in(
+    existing: &[serde_json::Value],
+    candidates: &[serde_json::Value],
+) -> Vec<serde_json::Value> {
+    let mut out: Vec<serde_json::Value> = Vec::with_capacity(candidates.len());
+    if candidates.iter().all(serde_json::Value::is_string) {
+        let mut seen: std::collections::HashSet<&str> = existing
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .collect();
+        for c in candidates {
+            if let Some(s) = c.as_str()
+                && seen.insert(s)
+            {
+                out.push(c.clone());
+            }
+        }
+    } else {
+        for c in candidates {
+            if !existing.contains(c) && !out.contains(c) {
+                out.push(c.clone());
+            }
+        }
+    }
+    out
 }
 
 /// Prepend 操作：在指定路径的数组头部插入元素。
@@ -1543,12 +1599,58 @@ fn execute_profile_patches(
 /// - **Scoped**: checks enabled, SSID, time range, core type, platform, and profile
 /// - **Runtime**: always matches in CLI mode
 pub fn check_patch_condition(patch: &Patch, context: &ExecutionContext) -> bool {
-    match &patch.scope {
+    check_scope_condition(&patch.scope, context)
+}
+
+/// 单条规则的条件（`- __when__: {...}` + `__rule__`）在执行时求值：
+/// DSL 解析器把条件预编译成 `__scope__`，这里按当前上下文决定保留规则字符串还是丢弃。
+/// 数组里没有条件条目时返回 `None`（直接使用原值）。
+fn resolve_conditional_items(
+    value: &serde_json::Value,
+    context: &ExecutionContext,
+) -> Option<serde_json::Value> {
+    let arr = value.as_array()?;
+    let is_conditional = |v: &serde_json::Value| {
+        v.as_object()
+            .is_some_and(|o| o.contains_key("__rule__") && o.contains_key("__when__"))
+    };
+    if !arr.iter().any(is_conditional) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        if !is_conditional(item) {
+            out.push(item.clone());
+            continue;
+        }
+        let obj = item.as_object()?;
+        let scope = obj
+            .get("__scope__")
+            .and_then(|s| serde_json::from_value::<crate::scope::Scope>(s.clone()).ok());
+        match scope {
+            Some(scope) => {
+                if check_scope_condition(&scope, context)
+                    && let Some(rule) = obj.get("__rule__")
+                {
+                    out.push(rule.clone());
+                }
+            }
+            None => {
+                // 没有预编译条件（例如手工构造的 Patch）：无法判断，丢弃并记录，
+                // 绝不把对象原样写进 rules（mihomo 只接受字符串规则）。
+                tracing::warn!(item = %item, "条件规则缺少预编译的 __scope__，已跳过");
+            }
+        }
+    }
+    Some(serde_json::Value::Array(out))
+}
+
+/// 判断作用域条件在当前上下文下是否成立。
+pub fn check_scope_condition(scope: &crate::scope::Scope, context: &ExecutionContext) -> bool {
+    match scope {
         crate::scope::Scope::Global => true,
-        crate::scope::Scope::Profile(_) => {
-            if let Some(pname) = &context.profile_name
-                && let crate::scope::Scope::Profile(scope_profile) = &patch.scope
-            {
+        crate::scope::Scope::Profile(scope_profile) => {
+            if let Some(pname) = &context.profile_name {
                 return PatchExecutor::profile_matches(pname, scope_profile);
             }
             // No profile_name in context (e.g., CLI without --profile flag):
