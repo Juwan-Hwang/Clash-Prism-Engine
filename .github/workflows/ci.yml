@@ -72,6 +72,11 @@ jobs:
         if: failure()
         run: cargo test --workspace --all-features -- --nocapture
 
+      - name: CLI end-to-end checks
+        run: |
+          cargo build -p prism-cli
+          bash scripts/cli-e2e.sh
+
   # ─── Test (MSRV) ────────────────────────────────────────
   test-msrv:
     name: Test (MSRV 1.91)
